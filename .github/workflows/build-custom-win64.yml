@@ -103,6 +103,7 @@ jobs:
           dotnet publish ./v2rayN.Windows/v2rayN.Windows.csproj \
             -c Release -r win-x64 \
             -p:SelfContained=true -p:EnableWindowsTargeting=true \
+            -p:PublishSingleFile=false \
             -p:InformationalVersion=${{ steps.ver.outputs.full }} \
             -o "$GITHUB_WORKSPACE/out"
 
