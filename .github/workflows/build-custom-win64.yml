@@ -1,0 +1,161 @@
+name: build-custom-win64
+
+on:
+  schedule:
+    - cron: "0 1 * * 1"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "上游 ref（默认 master，也可以填 tag）"
+        required: false
+        default: master
+
+permissions:
+  contents: write
+
+concurrency:
+  group: custom-win64
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/2dust/v2rayN
+  CORES: https://github.com/2dust/v2rayN-core-bin/raw/refs/heads/master/v2rayN-windows-64.zip
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: 检出本仓库（工作流 + 补丁）
+        uses: actions/checkout@v4
+        with:
+          path: self
+
+      - name: 读取上游版本
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="${{ github.event.inputs.upstream_ref || 'master' }}"
+          url="https://raw.githubusercontent.com/2dust/v2rayN/${ref}/Directory.Build.props"
+          if ! curl -fsSL "$url" -o props.xml; then
+            curl -fsSL "https://raw.githubusercontent.com/2dust/v2rayN/${ref}/v2rayN/Directory.Build.props" -o props.xml
+          fi
+          v=$(grep -oP '(?<=<Version>)[^<]+' props.xml | head -1)
+          test -n "$v"
+          { echo "ref=${ref}"; echo "version=${v}"; } >> "$GITHUB_OUTPUT"
+          echo "上游 ${ref} 版本 ${v}"
+
+      - name: 该版本已编译过就跳过
+        id: skip
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="custom-${{ steps.ver.outputs.version }}"
+          if gh release view "$tag" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "release $tag 已存在，跳过编译"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 克隆上游源码
+        if: steps.skip.outputs.exists == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ steps.ver.outputs.ref }}" "$UPSTREAM" upstream
+          cd upstream
+          git submodule update --init --recursive --depth 1
+
+      - name: 打定制补丁（全节点自动真连接延迟）
+        if: steps.skip.outputs.exists == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          git apply --verbose ../self/auto-realping.patch
+
+      - name: 安装 .NET 10
+        if: steps.skip.outputs.exists == 'false'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: 编译 v2rayN（自包含 win-x64）
+        if: steps.skip.outputs.exists == 'false'
+        shell: bash
+        working-directory: upstream/v2rayN
+        run: |
+          set -euo pipefail
+          dotnet publish ./v2rayN.Windows/v2rayN.Windows.csproj \
+            -c Release -r win-x64 \
+            -p:SelfContained=true -p:EnableWindowsTargeting=true \
+            -o "$GITHUB_WORKSPACE/out"
+
+      - name: 组装成品包（官方内核 + 定制 exe）
+        if: steps.skip.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $dir = "v2rayN-$v-custom-win64"
+          Invoke-WebRequest -Uri "$env:CORES" -OutFile cores.zip
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Expand-Archive -Path cores.zip -DestinationPath $dir -Force
+          Copy-Item -Path out\* -Destination $dir -Recurse -Force
+          Get-ChildItem -Path $dir -Recurse -Include *.pdb | Remove-Item -Force
+          @"
+          v2rayN $v 定制版（win-x64，自包含单文件）
+          改动：后台每 10 秒自动对全部节点做一轮真连接延迟测试；工具栏秒表按钮可开关（默认开）。
+          其他与官方一致，解压后运行 v2rayN.exe。
+          "@ | Set-Content -Path "$dir\使用说明.txt" -Encoding utf8
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip" -CompressionLevel Fastest
+          $h = (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower()
+          "$h  $dir.zip" | Set-Content "$dir.zip.sha256" -Encoding ascii
+          echo "sha256=$h"
+
+      - name: 发布 Release
+        if: steps.skip.outputs.exists == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          v="${{ steps.ver.outputs.version }}"
+          tag="custom-$v"
+          gh release create "$tag" \
+            "v2rayN-$v-custom-win64.zip" \
+            "v2rayN-$v-custom-win64.zip.sha256" \
+            -R "${{ github.repository }}" \
+            --title "v2rayN $v 定制版（全节点自动测延迟）" \
+            --notes "上游 ${{ steps.ver.outputs.ref }} 版本 $v + 定制补丁。
+          改动：后台每 10 秒自动测试全部节点的真连接延迟，工具栏秒表按钮可开关。
+          基于 GitHub Actions 自动构建（windows-latest / .NET 10 / self-contained win-x64）。"
+
+      - name: 通知（PushPlus）
+        if: always()
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          if [ "${{ job.status }}" = "success" ]; then
+            if [ "${{ steps.skip.outputs.exists }}" = "true" ]; then
+              title="v2rayN $v 已是最新定制版（跳过编译）"
+            else
+              title="v2rayN $v 定制版编译完成"
+            fi
+          else
+            title="v2rayN 自动编译失败（${{ job.status }}）"
+          fi
+          content="版本: $v
+          状态: ${{ job.status }}
+          跑批: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          下载: https://github.com/${{ github.repository }}/releases/tag/custom-$v"
+          if [ -n "$TOKEN" ]; then
+            curl -s -X POST "https://www.pushplus.plus/send" \
+              -d "token=$TOKEN" \
+              --data-urlencode "title=$title" \
+              --data-urlencode "content=$content" \
+              -d "template=txt" || true
+          fi
