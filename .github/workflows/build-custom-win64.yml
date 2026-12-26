@@ -91,6 +91,7 @@ jobs:
           dotnet publish ./v2rayN.Windows/v2rayN.Windows.csproj \
             -c Release -r win-x64 \
             -p:SelfContained=true -p:EnableWindowsTargeting=true \
+            -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true \
             -o "$GITHUB_WORKSPACE/out"
 
       - name: 组装成品包（官方内核 + 定制 exe）
@@ -127,7 +128,7 @@ jobs:
           6) 自动更新：从 https://github.com/ppp2020/v2rayN-custom-win64 检查新版本，自动下载、校验、替换并重启。
           其他与官方一致，解压后运行 v2rayN.exe。
           "@ | Set-Content -Path "$dir\使用说明.txt" -Encoding utf8
-          Compress-Archive -Path $dir -DestinationPath "v2rayN-windows-64.zip" -CompressionLevel Fastest
+          Compress-Archive -Path $dir -DestinationPath "v2rayN-windows-64.zip" -CompressionLevel Optimal
           $h = (Get-FileHash "v2rayN-windows-64.zip" -Algorithm SHA256).Hash.ToLower()
           "$h  v2rayN-windows-64.zip" | Set-Content "v2rayN-windows-64.zip.sha256" -Encoding ascii
           echo "sha256=$h"
