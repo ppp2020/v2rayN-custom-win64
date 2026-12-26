@@ -1,3 +1,66 @@
+diff --git a/v2rayN/ServiceLib/Common/Utils.cs b/v2rayN/ServiceLib/Common/Utils.cs
+index 3a4c470..8aa9441 100644
+--- a/v2rayN/ServiceLib/Common/Utils.cs
++++ b/v2rayN/ServiceLib/Common/Utils.cs
+@@ -928,7 +928,7 @@ public class Utils
+         try
+         {
+             return blFull
+-                ? $"{Global.AppName} - V{GetVersionInfo()} - {RuntimeInformation.ProcessArchitecture}"
++                ? $"{Global.AppName} - V{GetVersionDisplay()} - {RuntimeInformation.ProcessArchitecture}"
+                 : $"{Global.AppName}/{GetVersionInfo()}";
+         }
+         catch (Exception ex)
+@@ -939,6 +939,49 @@ public class Utils
+         return Global.AppName;
+     }
+ 
++    /// <summary>
++    /// 定制：标题栏用的版本号，带编译编号（如 8.0.6.202612261000），取不到时回退到 x.y.z。
++    /// </summary>
++    public static string GetVersionDisplay()
++    {
++        try
++        {
++            var info = Assembly.GetExecutingAssembly()
++                           ?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
++                           ?.InformationalVersion ?? string.Empty;
++            var plus = info.IndexOf('+');
++            if (plus > 0)
++            {
++                info = info[..plus];
++            }
++
++            var buf = string.Empty;
++            foreach (var ch in info)
++            {
++                if (char.IsDigit(ch) || ch == '.')
++                {
++                    buf += ch;
++                }
++                else
++                {
++                    break;
++                }
++            }
++
++            buf = buf.Trim('.');
++            if (buf.Split('.').Length >= 3)
++            {
++                return buf;
++            }
++        }
++        catch (Exception ex)
++        {
++            Logging.SaveLog(_tag, ex);
++        }
++
++        return GetVersionInfo();
++    }
++
+     public static string GetVersionInfo()
+     {
+         try
 diff --git a/v2rayN/ServiceLib/Global.cs b/v2rayN/ServiceLib/Global.cs
 index 4144bef..70498f0 100644
 --- a/v2rayN/ServiceLib/Global.cs
@@ -34,12 +97,13 @@ index 435de82..c0f706c 100644
  public class RoutingBasicItem
 diff --git a/v2rayN/ServiceLib/Services/CustomUpdater.cs b/v2rayN/ServiceLib/Services/CustomUpdater.cs
 new file mode 100644
-index 0000000..86f1648
+index 0000000..5433c27
 --- /dev/null
 +++ b/v2rayN/ServiceLib/Services/CustomUpdater.cs
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,267 @@
 +using System.IO.Compression;
 +using System.Reflection;
++using System.Net;
 +using System.Net.Http;
 +
 +namespace ServiceLib.Services;
@@ -71,6 +135,7 @@ index 0000000..86f1648
 +            await Task.Delay(TimeSpan.FromSeconds(120));
 +            while (true)
 +            {
++                var wait = TimeSpan.FromMinutes(10);
 +                try
 +                {
 +                    if (await CheckAndUpdateAsync())
@@ -78,11 +143,23 @@ index 0000000..86f1648
 +                        return;
 +                    }
 +                }
++                catch (HttpRequestException hex) when (hex.StatusCode == HttpStatusCode.NotFound)
++                {
++                    // 还没有任何发布，属正常情况，下次再查
++                }
++                catch (HttpRequestException hex) when (hex.StatusCode == HttpStatusCode.Forbidden
++                                                        || hex.StatusCode == HttpStatusCode.TooManyRequests)
++                {
++                    wait = TimeSpan.FromMinutes(60);
++                    Logging.SaveLog("CustomUpdater: GitHub 接口限流，60 分钟后再检查");
++                }
 +                catch (Exception ex)
 +                {
 +                    Logging.SaveLog(_tag, ex);
 +                }
-+                await Task.Delay(TimeSpan.FromHours(6));
++
++                // 定制：每 10 分钟检查一次（配合增量补丁，代价很小）
++                await Task.Delay(wait);
 +            }
 +        }
 +        catch (Exception ex)
@@ -292,7 +369,7 @@ index 0000000..86f1648
 +    }
 +}
 diff --git a/v2rayN/ServiceLib/Services/SpeedtestService.cs b/v2rayN/ServiceLib/Services/SpeedtestService.cs
-index 6de1d63..23294e0 100644
+index 6de1d63..fe7b9e5 100644
 --- a/v2rayN/ServiceLib/Services/SpeedtestService.cs
 +++ b/v2rayN/ServiceLib/Services/SpeedtestService.cs
 @@ -12,6 +12,9 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
@@ -323,19 +400,16 @@ index 6de1d63..23294e0 100644
      private async Task RunLoopAsync(ESpeedActionType actionType, List<ProfileItem> selecteds, CancellationTokenSource runCts)
      {
          try
-@@ -73,7 +87,10 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+@@ -73,7 +87,7 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
              }
              finally
              {
 -                await UpdateFunc("", ResUI.SpeedtestingCompleted);
-+                if (!SuppressNotice)
-+                {
-+                    await UpdateFunc("", ResUI.SpeedtestingCompleted);
-+                }
++                // 定制：不再弹“测试完成”提示
              }
  
              lock (_runLock)
-@@ -164,9 +181,7 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+@@ -164,9 +178,7 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
              });
          }
  
@@ -346,7 +420,7 @@ index 6de1d63..23294e0 100644
          if (lstSelected.Count > 1 && (actionType == ESpeedActionType.Speedtest || actionType == ESpeedActionType.Mixedtest))
          {
              NoticeManager.Instance.Enqueue(ResUI.SpeedtestingPressEscToExit);
-@@ -267,7 +282,10 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+@@ -267,7 +279,10 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
          {
              ct.ThrowIfCancellationRequested();
  
@@ -358,7 +432,7 @@ index 6de1d63..23294e0 100644
  
              if (pageSizeNext > _config.SpeedTestItem.MixedConcurrencyCount)
              {
-@@ -275,7 +293,7 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+@@ -275,7 +290,7 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
              }
              else
              {
@@ -367,7 +441,7 @@ index 6de1d63..23294e0 100644
              }
          }
      }
-@@ -293,9 +311,10 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+@@ -293,9 +308,10 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
              }
              await Task.Delay(1000, ct);
  
@@ -379,7 +453,7 @@ index 6de1d63..23294e0 100644
                  CancellationToken = ct,
              };
  
-@@ -535,8 +554,7 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+@@ -535,8 +551,7 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
      private async Task DoSpeedTest(ServerTestItem it,
          ConcurrentDictionary<string, byte> completedIds, CancellationToken ct = default)
      {
@@ -390,7 +464,7 @@ index 6de1d63..23294e0 100644
          var url = _config.SpeedTestItem.SpeedTestUrl;
          var timeout = _config.SpeedTestItem.SpeedTestTimeout;
 diff --git a/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs b/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
-index 39533a7..43c8f8b 100644
+index 39533a7..c9d8e6a 100644
 --- a/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
 +++ b/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
 @@ -18,10 +18,15 @@ public partial class ProfilesViewModel : MyReactiveObject
@@ -409,19 +483,16 @@ index 39533a7..43c8f8b 100644
      #region ObservableCollection
  
      public BulkObservableCollection<ProfileItemModel> ProfileItems { get; } = [];
-@@ -76,6 +81,11 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -76,6 +81,8 @@ public partial class ProfilesViewModel : MyReactiveObject
      public ReactiveCommand<RxVoid, RxVoid> SortServerResultCmd { get; }
      public ReactiveCommand<RxVoid, RxVoid> RemoveInvalidServerResultCmd { get; }
      public ReactiveCommand<RxVoid, RxVoid> FastRealPingCmd { get; }
 +    public ReactiveCommand<RxVoid, RxVoid> ToggleExcludeRealPingCmd { get; }
 +    public ReactiveCommand<RxVoid, RxVoid> ToggleShowAllNodesCmd { get; }
-+
-+    /// <summary>定制：被排除测试的节点在延迟列显示的标记</summary>
-+    public const string ExcludeTag = "已排除";
  
      //servers export
      public ReactiveCommand<RxVoid, RxVoid> Export2ClientConfigCmd { get; }
-@@ -176,6 +186,8 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -176,6 +183,8 @@ public partial class ProfilesViewModel : MyReactiveObject
          {
              await ServerSpeedtest(ESpeedActionType.FastRealping);
          });
@@ -430,7 +501,7 @@ index 39533a7..43c8f8b 100644
          MixedTestServerCmd = ReactiveCommand.CreateFromTask(async () =>
          {
              await ServerSpeedtest(ESpeedActionType.Mixedtest);
-@@ -251,6 +263,20 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -251,6 +260,20 @@ public partial class ProfilesViewModel : MyReactiveObject
  
          #endregion AppEvents
  
@@ -451,7 +522,7 @@ index 39533a7..43c8f8b 100644
          _ = Init();
      }
  
-@@ -284,13 +310,27 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -284,13 +307,27 @@ public partial class ProfilesViewModel : MyReactiveObject
          var item = ProfileItems.FirstOrDefault(it => it.IndexId == result.IndexId);
          if (item == null)
          {
@@ -479,16 +550,16 @@ index 39533a7..43c8f8b 100644
          }
          if (result.Speed.IsNotEmpty())
          {
-@@ -426,7 +466,7 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -426,7 +463,7 @@ public partial class ProfilesViewModel : MyReactiveObject
                          Sort = t33?.Sort ?? 0,
                          Delay = t33?.Delay ?? 0,
                          Speed = t33?.Speed ?? 0,
 -                        DelayVal = t33?.Delay != 0 ? $"{t33?.Delay}" : string.Empty,
-+                        DelayVal = IsExcludeRealPing(t.IndexId) ? ExcludeTag : (t33?.Delay != 0 ? $"{t33?.Delay}" : string.Empty),
++                        DelayVal = IsExcludeRealPing(t.IndexId) ? string.Empty : (t33?.Delay != 0 ? $"{t33?.Delay}" : string.Empty),
                          SpeedVal = t33?.Speed > 0 ? $"{t33?.Speed}" : t33?.Message ?? string.Empty,
                          IpInfo = t33?.IpInfo ?? string.Empty,
                          TodayDown = t22 == null ? "" : Utils.HumanFy(t22.TodayDown),
-@@ -435,6 +475,12 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -435,6 +472,12 @@ public partial class ProfilesViewModel : MyReactiveObject
                          TotalUp = t22 == null ? "" : Utils.HumanFy(t22.TotalUp)
                      }).OrderBy(t => t.Sort).ToList();
  
@@ -501,7 +572,7 @@ index 39533a7..43c8f8b 100644
          return lstModel;
      }
  
-@@ -746,17 +792,30 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -746,17 +789,30 @@ public partial class ProfilesViewModel : MyReactiveObject
          }
      }
  
@@ -535,7 +606,7 @@ index 39533a7..43c8f8b 100644
          }
          else
          {
-@@ -776,6 +835,10 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -776,6 +832,10 @@ public partial class ProfilesViewModel : MyReactiveObject
              });
              await Task.CompletedTask;
          });
@@ -546,7 +617,7 @@ index 39533a7..43c8f8b 100644
          _speedtestService?.RunLoop(actionType, lstSelected);
      }
  
-@@ -784,6 +847,152 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -784,6 +844,152 @@ public partial class ProfilesViewModel : MyReactiveObject
          _speedtestService?.ExitLoop();
      }
  
@@ -576,7 +647,7 @@ index 39533a7..43c8f8b 100644
 +            else
 +            {
 +                lstIds.Add(it.IndexId);
-+                it.DelayVal = ExcludeTag;
++                it.DelayVal = string.Empty;
 +                excludeCount++;
 +            }
 +        }
