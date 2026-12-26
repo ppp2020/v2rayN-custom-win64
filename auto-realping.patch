@@ -12,10 +12,10 @@ index 4144bef..70498f0 100644
  
      public static readonly List<string> OtherGeoUrls =
 diff --git a/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs b/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs
-index 435de82..ac0c088 100644
+index 435de82..c0f706c 100644
 --- a/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs
 +++ b/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs
-@@ -160,6 +160,10 @@ public class SpeedTestItem
+@@ -160,6 +160,16 @@ public class SpeedTestItem
      public string UdpTestTarget { get; set; }
      public int? SpeedTestPageSize { get; set; }
      public int? SpeedTestDelayInterval { get; set; }
@@ -23,6 +23,12 @@ index 435de82..ac0c088 100644
 +    // 后台自动测试真连接延迟的间隔（秒），0/负数表示关闭
 +    public int AutoRealPingInterval { get; set; } = 10;
 +    public bool AutoRealPingEnabled { get; set; } = true;
++
++    // 右键“排除测试连接”加入的节点 IndexId，持久化保存，永久跳过真连接延迟测试
++    public List<string> ExcludeRealPingIds { get; set; } = [];
++
++    // 只显示测试成功的节点：失败/超时的节点暂时从列表隐藏，后台继续重测，成功后自动重新出现
++    public bool HideFailedNodes { get; set; } = true;
  }
  
  public class RoutingBasicItem
@@ -226,10 +232,20 @@ index 0000000..ed48c43
 +    }
 +}
 diff --git a/v2rayN/ServiceLib/Services/SpeedtestService.cs b/v2rayN/ServiceLib/Services/SpeedtestService.cs
-index 6de1d63..a5d9302 100644
+index 6de1d63..23294e0 100644
 --- a/v2rayN/ServiceLib/Services/SpeedtestService.cs
 +++ b/v2rayN/ServiceLib/Services/SpeedtestService.cs
-@@ -55,6 +55,17 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+@@ -12,6 +12,9 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+     private readonly int _speedTestPageSize = config.SpeedTestItem.SpeedTestPageSize ?? Global.SpeedTestPageSize;
+     private readonly TimeSpan _delayInterval = TimeSpan.FromSeconds(config.SpeedTestItem.SpeedTestDelayInterval ?? 1);
+ 
++    /// <summary>定制：后台自动测试时静默，不弹提示。</summary>
++    public bool SuppressNotice { get; set; }
++
+     public Task RunLoop(ESpeedActionType actionType, List<ProfileItem> selecteds, CancellationToken ct = default)
+     {
+         CancellationTokenSource runCts;
+@@ -55,6 +58,17 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
          }
      }
  
@@ -247,13 +263,81 @@ index 6de1d63..a5d9302 100644
      private async Task RunLoopAsync(ESpeedActionType actionType, List<ProfileItem> selecteds, CancellationTokenSource runCts)
      {
          try
+@@ -73,7 +87,10 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+             }
+             finally
+             {
+-                await UpdateFunc("", ResUI.SpeedtestingCompleted);
++                if (!SuppressNotice)
++                {
++                    await UpdateFunc("", ResUI.SpeedtestingCompleted);
++                }
+             }
+ 
+             lock (_runLock)
+@@ -164,9 +181,7 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+             });
+         }
+ 
+-        //clear test result
+-        await SetTestResultAsync(lstSelected, actionType, ResUI.Speedtesting).ConfigureAwait(false);
+-
++        // 定制：不再在开测前清空上一轮结果，旧延迟保持显示，直到该节点的新结果回来才覆盖
+         if (lstSelected.Count > 1 && (actionType == ESpeedActionType.Speedtest || actionType == ESpeedActionType.Mixedtest))
+         {
+             NoticeManager.Instance.Enqueue(ResUI.SpeedtestingPressEscToExit);
+@@ -267,7 +282,10 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+         {
+             ct.ThrowIfCancellationRequested();
+ 
+-            await UpdateFunc("", string.Format(ResUI.SpeedtestingTestFailedPart, lstFailed.Count));
++            if (!SuppressNotice)
++            {
++                await UpdateFunc("", string.Format(ResUI.SpeedtestingTestFailedPart, lstFailed.Count));
++            }
+ 
+             if (pageSizeNext > _config.SpeedTestItem.MixedConcurrencyCount)
+             {
+@@ -275,7 +293,7 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+             }
+             else
+             {
+-                await RunMixedTestAsync(lstSelected, completedIds, _config.SpeedTestItem.MixedConcurrencyCount, false, ct);
++                await RunMixedTestAsync(lstFailed, completedIds, 1, false, ct);
+             }
+         }
+     }
+@@ -293,9 +311,10 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+             }
+             await Task.Delay(1000, ct);
+ 
++            // 定制：逐个串行测试，同一时刻只测一个节点
+             var parallelOptions = new ParallelOptions
+             {
+-                MaxDegreeOfParallelism = selecteds.Count,
++                MaxDegreeOfParallelism = 1,
+                 CancellationToken = ct,
+             };
+ 
+@@ -535,8 +554,7 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+     private async Task DoSpeedTest(ServerTestItem it,
+         ConcurrentDictionary<string, byte> completedIds, CancellationToken ct = default)
+     {
+-        await UpdateFunc(it.IndexId, "", ResUI.Speedtesting);
+-
++        // 定制：不再写“测试中”，直接等新的测速结果回来覆盖旧值
+         var handler = HttpClientHelper.CreateProxySocketsHttpHandler(it.Port, new());
+         var url = _config.SpeedTestItem.SpeedTestUrl;
+         var timeout = _config.SpeedTestItem.SpeedTestTimeout;
 diff --git a/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs b/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
-index 39533a7..8b312bb 100644
+index 39533a7..cb9b31a 100644
 --- a/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
 +++ b/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
-@@ -19,9 +19,13 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -18,10 +18,15 @@ public partial class ProfilesViewModel : MyReactiveObject
+     private string _serverFilter = string.Empty;
      private readonly Dictionary<string, bool> _dicHeaderSort = new();
      private SpeedtestService? _speedtestService;
++    private bool _needRefreshServers;
      private string? _pendingSelectIndexId;
 +    private CancellationTokenSource? _autoRealPingCts;
  
@@ -265,7 +349,26 @@ index 39533a7..8b312bb 100644
      #region ObservableCollection
  
      public BulkObservableCollection<ProfileItemModel> ProfileItems { get; } = [];
-@@ -251,6 +255,20 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -76,6 +81,10 @@ public partial class ProfilesViewModel : MyReactiveObject
+     public ReactiveCommand<RxVoid, RxVoid> SortServerResultCmd { get; }
+     public ReactiveCommand<RxVoid, RxVoid> RemoveInvalidServerResultCmd { get; }
+     public ReactiveCommand<RxVoid, RxVoid> FastRealPingCmd { get; }
++    public ReactiveCommand<RxVoid, RxVoid> ToggleExcludeRealPingCmd { get; }
++
++    /// <summary>定制：被排除测试的节点在延迟列显示的标记</summary>
++    public const string ExcludeTag = "已排除";
+ 
+     //servers export
+     public ReactiveCommand<RxVoid, RxVoid> Export2ClientConfigCmd { get; }
+@@ -176,6 +185,7 @@ public partial class ProfilesViewModel : MyReactiveObject
+         {
+             await ServerSpeedtest(ESpeedActionType.FastRealping);
+         });
++        ToggleExcludeRealPingCmd = ReactiveCommand.CreateFromTask(ToggleExcludeRealPing, canEditRemove);
+         MixedTestServerCmd = ReactiveCommand.CreateFromTask(async () =>
+         {
+             await ServerSpeedtest(ESpeedActionType.Mixedtest);
+@@ -251,6 +261,20 @@ public partial class ProfilesViewModel : MyReactiveObject
  
          #endregion AppEvents
  
@@ -286,10 +389,160 @@ index 39533a7..8b312bb 100644
          _ = Init();
      }
  
-@@ -784,6 +802,73 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -284,13 +308,27 @@ public partial class ProfilesViewModel : MyReactiveObject
+         var item = ProfileItems.FirstOrDefault(it => it.IndexId == result.IndexId);
+         if (item == null)
+         {
++            // 定制：列表里被隐藏的失败节点测通了，需要刷新列表把它显示回来
++            if (_config.SpeedTestItem.HideFailedNodes
++                && result.Delay.IsNotEmpty()
++                && result.Delay.ToInt() > 0)
++            {
++                _needRefreshServers = true;
++            }
+             return;
+         }
+ 
+         if (result.Delay.IsNotEmpty())
+         {
++            var oldDelay = item.Delay;
+             item.Delay = result.Delay.ToInt();
+             item.DelayVal = result.Delay ?? string.Empty;
++
++            // 定制：由可用变成不可用，需要刷新列表把它隐藏掉
++            if (_config.SpeedTestItem.HideFailedNodes && oldDelay >= 0 && item.Delay < 0)
++            {
++                _needRefreshServers = true;
++            }
+         }
+         if (result.Speed.IsNotEmpty())
+         {
+@@ -426,7 +464,7 @@ public partial class ProfilesViewModel : MyReactiveObject
+                         Sort = t33?.Sort ?? 0,
+                         Delay = t33?.Delay ?? 0,
+                         Speed = t33?.Speed ?? 0,
+-                        DelayVal = t33?.Delay != 0 ? $"{t33?.Delay}" : string.Empty,
++                        DelayVal = IsExcludeRealPing(t.IndexId) ? ExcludeTag : (t33?.Delay != 0 ? $"{t33?.Delay}" : string.Empty),
+                         SpeedVal = t33?.Speed > 0 ? $"{t33?.Speed}" : t33?.Message ?? string.Empty,
+                         IpInfo = t33?.IpInfo ?? string.Empty,
+                         TodayDown = t22 == null ? "" : Utils.HumanFy(t22.TodayDown),
+@@ -435,6 +473,12 @@ public partial class ProfilesViewModel : MyReactiveObject
+                         TotalUp = t22 == null ? "" : Utils.HumanFy(t22.TotalUp)
+                     }).OrderBy(t => t.Sort).ToList();
+ 
++        // 定制：只显示测试成功的节点，失败/超时的暂时隐藏（被排除测试的节点始终显示）
++        if (_config.SpeedTestItem.HideFailedNodes)
++        {
++            lstModel = lstModel.Where(t => t.Delay >= 0 || IsExcludeRealPing(t.IndexId)).ToList();
++        }
++
+         return lstModel;
+     }
+ 
+@@ -746,17 +790,30 @@ public partial class ProfilesViewModel : MyReactiveObject
+         }
+     }
+ 
+-    public async Task ServerSpeedtest(ESpeedActionType actionType)
++    public async Task ServerSpeedtest(ESpeedActionType actionType, bool silent = false)
+     {
+         List<ProfileItem>? lstSelected;
++        var isFastRealping = actionType == ESpeedActionType.FastRealping;
+         if (actionType is ESpeedActionType.Mixedtest or ESpeedActionType.FastRealping)
+         {
+-            if (actionType == ESpeedActionType.FastRealping)
++            if (isFastRealping)
+             {
+                 actionType = ESpeedActionType.Realping;
+             }
+ 
+-            lstSelected = JsonUtils.Deserialize<List<ProfileItem>>(JsonUtils.Serialize(ProfileItems?.OrderBy(t => t.Sort).ToList()));
++            if (isFastRealping)
++            {
++                // 定制：全量真连接测试取数据库里的全部节点，列表里被隐藏的失败节点同样继续测
++                var lstAllModel = await ConfigDbQuery.ProfileModels(_config.SubIndexId, _serverFilter);
++                lstSelected = JsonUtils.Deserialize<List<ProfileItem>>(JsonUtils.Serialize(lstAllModel?.ToList()));
++            }
++            else
++            {
++                lstSelected = JsonUtils.Deserialize<List<ProfileItem>>(JsonUtils.Serialize(ProfileItems?.OrderBy(t => t.Sort).ToList()));
++            }
++
++            // 定制：右键“排除测试连接”的节点永远不参与全量测试
++            lstSelected = lstSelected?.Where(t => !IsExcludeRealPing(t.IndexId)).ToList();
+         }
+         else
+         {
+@@ -776,6 +833,10 @@ public partial class ProfilesViewModel : MyReactiveObject
+             });
+             await Task.CompletedTask;
+         });
++        if (_speedtestService is not null)
++        {
++            _speedtestService.SuppressNotice = silent;
++        }
+         _speedtestService?.RunLoop(actionType, lstSelected);
+     }
+ 
+@@ -784,6 +845,138 @@ public partial class ProfilesViewModel : MyReactiveObject
          _speedtestService?.ExitLoop();
      }
  
++    /// <summary>
++    /// 定制：右键切换“排除测试连接”。被排除的节点不参与一键测试与后台自动测试，并写入配置永久生效。
++    /// </summary>
++    private async Task ToggleExcludeRealPing()
++    {
++        var lstSelected = SelectedProfiles?.Where(t => !t.IndexId.IsNullOrEmpty()).ToList();
++        if (lstSelected is null || lstSelected.Count <= 0)
++        {
++            return;
++        }
++
++        var lstIds = _config.SpeedTestItem.ExcludeRealPingIds ?? [];
++        var excludeCount = 0;
++        var restoreCount = 0;
++
++        foreach (var it in lstSelected)
++        {
++            if (lstIds.Contains(it.IndexId))
++            {
++                lstIds.Remove(it.IndexId);
++                it.DelayVal = string.Empty;
++                restoreCount++;
++            }
++            else
++            {
++                lstIds.Add(it.IndexId);
++                it.DelayVal = ExcludeTag;
++                excludeCount++;
++            }
++        }
++
++        _config.SpeedTestItem.ExcludeRealPingIds = lstIds;
++        await ConfigTextHandler.SaveConfig();
++
++        if (excludeCount > 0)
++        {
++            NoticeManager.Instance.Enqueue($"已排除 {excludeCount} 个节点，不再参与真连接延迟测试");
++        }
++        if (restoreCount > 0)
++        {
++            NoticeManager.Instance.Enqueue($"已恢复 {restoreCount} 个节点参与测试");
++        }
++    }
++
++    private bool IsExcludeRealPing(string? indexId)
++    {
++        if (indexId.IsNullOrEmpty())
++        {
++            return false;
++        }
++
++        var lstIds = _config.SpeedTestItem.ExcludeRealPingIds;
++        return lstIds is not null && lstIds.Contains(indexId);
++    }
++
 +    /// <summary>
 +    /// 后台定时自动执行“一键测试真连接延迟”（默认 10 秒一轮，间隔可在配置 SpeedTestItem.AutoRealPingInterval 修改，0 关闭）。
 +    /// </summary>
@@ -318,16 +571,26 @@ index 39533a7..8b312bb 100644
 +                {
 +                    RxSchedulers.MainThreadScheduler.Schedule(() =>
 +                    {
-+                        if (ct.IsCancellationRequested || !AutoRealPingEnabled)
++                        if (ct.IsCancellationRequested)
 +                        {
 +                            return;
 +                        }
-+                        if (ProfileItems.Count <= 0 || _speedtestService?.IsRunning == true)
++                        // 定制：测试结果改变了节点的显示状态，刷新列表（失败的隐藏 / 恢复的显示回来）
++                        if (_needRefreshServers)
++                        {
++                            _needRefreshServers = false;
++                            _ = RefreshServers();
++                        }
++                        if (!AutoRealPingEnabled)
 +                        {
 +                            return;
 +                        }
-+                        // 用 FastRealping 走“一键测试真连接延迟”那条路径：测试当前列表内全部节点
-+                        _ = ServerSpeedtest(ESpeedActionType.FastRealping);
++                        if (_speedtestService?.IsRunning == true)
++                        {
++                            return;
++                        }
++                        // 用 FastRealping 走“一键测试真连接延迟”那条路径：逐个串行测试当前列表内全部节点，后台静默
++                        _ = ServerSpeedtest(ESpeedActionType.FastRealping, true);
 +                    });
 +
 +                    await Task.Delay(TimeSpan.FromSeconds(intervalSec), ct);
@@ -373,7 +636,7 @@ index 499ec5f..f0bed7c 100644
  
          App.Current.SessionEnding += Current_SessionEnding;
 diff --git a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml
-index 59df179..2fc2598 100644
+index 59df179..e7c4563 100644
 --- a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml
 +++ b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml
 @@ -88,6 +88,14 @@
@@ -391,11 +654,26 @@ index 59df179..2fc2598 100644
                  <Button
                      x:Name="menuMixedTestServer"
                      Width="30"
+@@ -172,6 +180,10 @@
+                             Height="{StaticResource MenuItemHeight}"
+                             Header="{x:Static resx:ResUI.menuSpeedServer}"
+                             InputGestureText="Ctrl+T" />
++                        <MenuItem
++                            x:Name="menuToggleExcludeRealPing"
++                            Height="{StaticResource MenuItemHeight}"
++                            Header="排除/恢复测试连接" />
+                         <MenuItem
+                             x:Name="menuSortServerResult"
+                             Height="{StaticResource MenuItemHeight}"
 diff --git a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs
-index aa6cccc..66c9d0b 100644
+index aa6cccc..a59db14 100644
 --- a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs
 +++ b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs
-@@ -75,6 +75,7 @@ public partial class ProfilesView
+@@ -72,9 +72,11 @@ public partial class ProfilesView
+             this.BindCommand(ViewModel, vm => vm.RealPingServerCmd, v => v.menuRealPingServer).DisposeWith(disposables);
+             this.BindCommand(ViewModel, vm => vm.UdpTestServerCmd, v => v.menuUdpTestServer).DisposeWith(disposables);
+             this.BindCommand(ViewModel, vm => vm.SpeedServerCmd, v => v.menuSpeedServer).DisposeWith(disposables);
++            this.BindCommand(ViewModel, vm => vm.ToggleExcludeRealPingCmd, v => v.menuToggleExcludeRealPing).DisposeWith(disposables);
              this.BindCommand(ViewModel, vm => vm.SortServerResultCmd, v => v.menuSortServerResult).DisposeWith(disposables);
              this.BindCommand(ViewModel, vm => vm.RemoveInvalidServerResultCmd, v => v.menuRemoveInvalidServerResult).DisposeWith(disposables);
              this.BindCommand(ViewModel, vm => vm.FastRealPingCmd, v => v.btnFastRealPing).DisposeWith(disposables);
@@ -403,3 +681,41 @@ index aa6cccc..66c9d0b 100644
  
              //servers export
              this.BindCommand(ViewModel, vm => vm.Export2ClientConfigCmd, v => v.menuExport2ClientConfig).DisposeWith(disposables);
+@@ -358,6 +360,9 @@ public partial class ProfilesView
+                     }
+                 }
+             }
++
++            // 定制：状态栏只保留 类型/别名/地址/延迟/今日下载/总下载，其余列一律隐藏
++            ApplyColumnLayout();
+         }
+         catch (Exception ex)
+         {
+@@ -365,6 +370,27 @@ public partial class ProfilesView
+         }
+     }
+ 
++    /// <summary>
++    /// 定制：固定状态栏显示的列，其余列隐藏（不受历史保存的列设置影响）。
++    /// </summary>
++    private void ApplyColumnLayout()
++    {
++        var keepCols = new List<string> { "ConfigType", "Remarks", "Address", "DelayVal", "TodayDown", "TotalDown" };
++        var displayIndex = 0;
++        foreach (var col in lstProfiles.Columns.Cast<MyDGTextColumn>())
++        {
++            if (keepCols.Contains(col.ExName))
++            {
++                col.Visibility = Visibility.Visible;
++                col.DisplayIndex = displayIndex++;
++            }
++            else
++            {
++                col.Visibility = Visibility.Collapsed;
++            }
++        }
++    }
++
+     private void StorageUI()
+     {
+         try
