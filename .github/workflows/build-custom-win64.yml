@@ -42,8 +42,10 @@ jobs:
           fi
           v=$(grep -oP '(?<=<Version>)[^<]+' props.xml | head -1)
           test -n "$v"
-          { echo "ref=${ref}"; echo "version=${v}"; } >> "$GITHUB_OUTPUT"
-          echo "上游 ${ref} 版本 ${v}"
+          bn=$(date -u +%Y%m%d%H%M)
+          full="${v}.${bn}"
+          { echo "ref=${ref}"; echo "version=${v}"; echo "full=${full}"; } >> "$GITHUB_OUTPUT"
+          echo "上游 ${ref} 版本 ${v}，本次构建版本号 ${full}"
 
       - name: 该版本已编译过就跳过
         id: skip
@@ -51,10 +53,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          tag="${{ steps.ver.outputs.version }}"
-          if gh release view "$tag" -R "${{ github.repository }}" >/dev/null 2>&1; then
+          v="${{ steps.ver.outputs.version }}"
+          tags=$(gh release list -R "${{ github.repository }}" --limit 200 --json tagName -q '.[].tagName' 2>/dev/null || true)
+          if printf '%s\n' "$tags" | grep -qx "$v" || printf '%s\n' "$tags" | grep -q "^${v}\."; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "release $tag 已存在，跳过编译"
+            echo "上游版本 $v 已有发布，跳过编译"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
@@ -91,8 +94,35 @@ jobs:
           dotnet publish ./v2rayN.Windows/v2rayN.Windows.csproj \
             -c Release -r win-x64 \
             -p:SelfContained=true -p:EnableWindowsTargeting=true \
-            -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true \
+            -p:InformationalVersion=${{ steps.ver.outputs.full }} \
             -o "$GITHUB_WORKSPACE/out"
+
+      - name: 找上一版的文件清单（用于增量补丁）
+        id: prev
+        if: steps.skip.outputs.exists == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          prev=$(gh release list -R "${{ github.repository }}" --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)
+          echo "tag=$prev" >> "$GITHUB_OUTPUT"
+          mkdir -p prev
+          if [ -n "$prev" ]; then
+            gh release download "$prev" -R "${{ github.repository }}" -p files.json -D prev --clobber || true
+          fi
+          ls -l prev || true
+
+      - name: 生成增量补丁（只含变动文件）
+        if: steps.skip.outputs.exists == 'false'
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          python self/make_patch.py out files.json patch.zip "${{ steps.prev.outputs.tag }}" prev/files.json
+          ls -lh files.json patch.zip
 
       - name: 组装成品包（官方内核 + 定制 exe）
         if: steps.skip.outputs.exists == 'false'
@@ -140,16 +170,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          v="${{ steps.ver.outputs.version }}"
-          gh release create "$v" \
-            "v2rayN-windows-64.zip" \
-            "v2rayN-windows-64.zip.sha256" \
+          full="${{ steps.ver.outputs.full }}"
+          prev="${{ steps.prev.outputs.tag }}"
+          assets=("v2rayN-windows-64.zip" "v2rayN-windows-64.zip.sha256" "files.json")
+          if [ -n "$prev" ]; then
+            cp patch.zip "patch-from-${prev}.zip"
+            assets+=("patch-from-${prev}.zip")
+            echo "增量补丁 patch-from-${prev}.zip 大小：$(du -h "patch-from-${prev}.zip" | cut -f1)"
+          fi
+          gh release create "$full" "${assets[@]}" \
             -R "${{ github.repository }}" \
-            --title "v2rayN $v 定制版（全节点自动测延迟 + 自动更新）" \
-            --notes "上游 ${{ steps.ver.outputs.ref }} 版本 $v + 定制补丁。
-          改动：① 后台每 10 秒自动测试全部节点的真连接延迟，工具栏秒表按钮可开关；② 自动更新，检查本仓库最新 Release 并静默替换重启。
-          基于 GitHub Actions 自动构建（windows-latest / .NET 10 / self-contained win-x64）。
-          客户端「检查更新」已指向本仓库，下载的就是这个包。"
+            --title "v2rayN $full 定制版（全节点自动测延迟 + 增量更新）" \
+            --notes "上游 ${{ steps.ver.outputs.ref }} 版本 ${{ steps.ver.outputs.version }}，编译编号 $full。
+          改动：① 后台每 10 秒逐个串行测试全部节点的真连接延迟，工具栏秒表按钮可开关；② 只显示测通的节点，失败隐藏但继续重测；③ 右键排除/恢复测试连接；④ 右键显示全部连接；⑤ 状态栏精简为 6 列；⑥ 自动更新优先用增量补丁 patch-from-<旧版本>.zip，找不到才下整包。
+          基于 GitHub Actions 自动构建（windows-latest / .NET 10 / self-contained win-x64）。"
 
       - name: 通知（PushPlus + 邮件）
         if: always()
@@ -159,11 +193,11 @@ jobs:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
-          VERSION: ${{ steps.ver.outputs.version }}
+          VERSION: ${{ steps.ver.outputs.full }}
           STATUS: ${{ job.status }}
           SKIPPED: ${{ steps.skip.outputs.exists }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          DL_URL: https://github.com/${{ github.repository }}/releases/tag/${{ steps.ver.outputs.version }}
+          DL_URL: https://github.com/${{ github.repository }}/releases/tag/${{ steps.ver.outputs.full }}
           PYTHONIOENCODING: utf-8
           PYTHONUTF8: "1"
         run: python self/notify.py
