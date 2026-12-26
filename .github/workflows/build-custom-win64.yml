@@ -147,4 +147,6 @@ jobs:
           SKIPPED: ${{ steps.skip.outputs.exists }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
           DL_URL: https://github.com/${{ github.repository }}/releases/tag/${{ steps.ver.outputs.version }}
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
         run: python self/notify.py
