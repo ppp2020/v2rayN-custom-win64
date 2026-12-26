@@ -5,10 +5,11 @@
 1. **全节点自动测延迟**：后台每 10 秒对列表里全部节点做一轮「真连接延迟」测试，工具栏秒表按钮可开关（默认开）。
 2. **自动更新**：程序启动 2 分钟后检查本仓库最新 Release，版本更高就后台下载 → 校验 sha256 → 解包 → 写一个替换脚本 → 重启完成更新；之后每 6 小时复查一次。内置「检查更新」菜单同样指向本仓库。
 
-本仓库只放两样东西：
+本仓库只放这几样东西：
 
-- `.github/workflows/build-custom-win64.yml` —— 工作流：读上游版本 → 克隆源码 → 应用补丁 → 编译 → 组装官方内核 → 发 Release → PushPlus 通知
+- `.github/workflows/build-custom-win64.yml` —— 工作流：读上游版本 → 克隆源码 → 应用补丁 → 编译 → 组装官方内核 → 发 Release → 通知
 - `auto-realping.patch` —— 定制补丁（8 个文件、304 行，含新增 `CustomUpdater.cs`）
+- `notify.py` —— 构建通知：PushPlus + QQ 邮件，全部走 UTF-8（Windows runner 控制台默认 cp1252，早先用 curl 发中文会变 `??`，已改由 Python 显式编码）
 
 ## 触发方式
 
