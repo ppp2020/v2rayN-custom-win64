@@ -1,0 +1,181 @@
+diff --git a/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs b/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs
+index 435de82..ac0c088 100644
+--- a/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs
++++ b/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs
+@@ -160,6 +160,10 @@ public class SpeedTestItem
+     public string UdpTestTarget { get; set; }
+     public int? SpeedTestPageSize { get; set; }
+     public int? SpeedTestDelayInterval { get; set; }
++
++    // 后台自动测试真连接延迟的间隔（秒），0/负数表示关闭
++    public int AutoRealPingInterval { get; set; } = 10;
++    public bool AutoRealPingEnabled { get; set; } = true;
+ }
+ 
+ public class RoutingBasicItem
+diff --git a/v2rayN/ServiceLib/Services/SpeedtestService.cs b/v2rayN/ServiceLib/Services/SpeedtestService.cs
+index 6de1d63..a5d9302 100644
+--- a/v2rayN/ServiceLib/Services/SpeedtestService.cs
++++ b/v2rayN/ServiceLib/Services/SpeedtestService.cs
+@@ -55,6 +55,17 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+         }
+     }
+ 
++    public bool IsRunning
++    {
++        get
++        {
++            lock (_runLock)
++            {
++                return _runCtsList.Count > 0;
++            }
++        }
++    }
++
+     private async Task RunLoopAsync(ESpeedActionType actionType, List<ProfileItem> selecteds, CancellationTokenSource runCts)
+     {
+         try
+diff --git a/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs b/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
+index 39533a7..8b312bb 100644
+--- a/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
++++ b/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
+@@ -19,9 +19,13 @@ public partial class ProfilesViewModel : MyReactiveObject
+     private readonly Dictionary<string, bool> _dicHeaderSort = new();
+     private SpeedtestService? _speedtestService;
+     private string? _pendingSelectIndexId;
++    private CancellationTokenSource? _autoRealPingCts;
+ 
+     #endregion private prop
+ 
++    [Reactive]
++    public partial bool AutoRealPingEnabled { get; set; }
++
+     #region ObservableCollection
+ 
+     public BulkObservableCollection<ProfileItemModel> ProfileItems { get; } = [];
+@@ -251,6 +255,20 @@ public partial class ProfilesViewModel : MyReactiveObject
+ 
+         #endregion AppEvents
+ 
++        AutoRealPingEnabled = _config.SpeedTestItem.AutoRealPingEnabled;
++        this.WhenAnyValue(x => x.AutoRealPingEnabled)
++            .SubscribeAsync(async v =>
++            {
++                if (_config.SpeedTestItem.AutoRealPingEnabled == v)
++                {
++                    return;
++                }
++                _config.SpeedTestItem.AutoRealPingEnabled = v;
++                await ConfigTextHandler.SaveConfig();
++            });
++
++        StartAutoRealPing();
++
+         _ = Init();
+     }
+ 
+@@ -784,6 +802,73 @@ public partial class ProfilesViewModel : MyReactiveObject
+         _speedtestService?.ExitLoop();
+     }
+ 
++    /// <summary>
++    /// 后台定时自动执行“一键测试真连接延迟”（默认 10 秒一轮，间隔可在配置 SpeedTestItem.AutoRealPingInterval 修改，0 关闭）。
++    /// </summary>
++    public void StartAutoRealPing()
++    {
++        StopAutoRealPing();
++
++        var intervalSec = _config.SpeedTestItem.AutoRealPingInterval;
++        if (intervalSec <= 0)
++        {
++            return;
++        }
++
++        var cts = new CancellationTokenSource();
++        _autoRealPingCts = cts;
++        var ct = cts.Token;
++
++        _ = Task.Run(async () =>
++        {
++            try
++            {
++                // 启动后稍等，避免与界面初始化抢资源
++                await Task.Delay(TimeSpan.FromSeconds(8), ct);
++
++                while (!ct.IsCancellationRequested)
++                {
++                    RxSchedulers.MainThreadScheduler.Schedule(() =>
++                    {
++                        if (ct.IsCancellationRequested || !AutoRealPingEnabled)
++                        {
++                            return;
++                        }
++                        if (ProfileItems.Count <= 0 || _speedtestService?.IsRunning == true)
++                        {
++                            return;
++                        }
++                        // 用 FastRealping 走“一键测试真连接延迟”那条路径：测试当前列表内全部节点
++                        _ = ServerSpeedtest(ESpeedActionType.FastRealping);
++                    });
++
++                    await Task.Delay(TimeSpan.FromSeconds(intervalSec), ct);
++                }
++            }
++            catch (OperationCanceledException)
++            {
++                // 正常退出
++            }
++            catch (Exception ex)
++            {
++                Logging.SaveLog("AutoRealPing", ex);
++            }
++        }, ct);
++    }
++
++    public void StopAutoRealPing()
++    {
++        try
++        {
++            _autoRealPingCts?.Cancel();
++        }
++        catch
++        {
++            // 忽略
++        }
++        _autoRealPingCts = null;
++    }
++
+     private async Task Export2ClientConfigAsync(bool blClipboard)
+     {
+         var item = await ConfigDbQuery.GetProfileItem(SelectedProfile.IndexId);
+diff --git a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml
+index 59df179..2fc2598 100644
+--- a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml
++++ b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml
+@@ -88,6 +88,14 @@
+                     ToolTip="{x:Static resx:ResUI.menuFastRealPing}">
+                     <materialDesign:PackIcon VerticalAlignment="Center" Kind="LightningBolt" />
+                 </Button>
++                <ToggleButton
++                    x:Name="togAutoRealPing"
++                    Width="30"
++                    Height="30"
++                    Margin="{StaticResource MarginLeftRight4}"
++                    ToolTip="后台自动测试真连接延迟（10秒一次，点按可开关）">
++                    <materialDesign:PackIcon VerticalAlignment="Center" Kind="Timer" />
++                </ToggleButton>
+                 <Button
+                     x:Name="menuMixedTestServer"
+                     Width="30"
+diff --git a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs
+index aa6cccc..66c9d0b 100644
+--- a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs
++++ b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs
+@@ -75,6 +75,7 @@ public partial class ProfilesView
+             this.BindCommand(ViewModel, vm => vm.SortServerResultCmd, v => v.menuSortServerResult).DisposeWith(disposables);
+             this.BindCommand(ViewModel, vm => vm.RemoveInvalidServerResultCmd, v => v.menuRemoveInvalidServerResult).DisposeWith(disposables);
+             this.BindCommand(ViewModel, vm => vm.FastRealPingCmd, v => v.btnFastRealPing).DisposeWith(disposables);
++            this.Bind(ViewModel, vm => vm.AutoRealPingEnabled, v => v.togAutoRealPing.IsChecked).DisposeWith(disposables);
+ 
+             //servers export
+             this.BindCommand(ViewModel, vm => vm.Export2ClientConfigCmd, v => v.menuExport2ClientConfig).DisposeWith(disposables);
