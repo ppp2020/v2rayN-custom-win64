@@ -15,6 +15,13 @@ from email.header import Header
 from email.mime.text import MIMEText
 from email.utils import formataddr
 
+# Windows runner 的控制台默认 cp1252，直接 print 中文会 UnicodeEncodeError
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:  # noqa: BLE001
+    pass
+
 ver = os.environ.get("VERSION", "?")
 status = os.environ.get("STATUS", "?")
 run_url = os.environ.get("RUN_URL", "")
