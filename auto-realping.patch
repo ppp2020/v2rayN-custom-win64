@@ -1,3 +1,16 @@
+diff --git a/v2rayN/ServiceLib/Global.cs b/v2rayN/ServiceLib/Global.cs
+index 4144bef..70498f0 100644
+--- a/v2rayN/ServiceLib/Global.cs
++++ b/v2rayN/ServiceLib/Global.cs
+@@ -730,7 +730,7 @@ public class Global
+         { ECoreType.overtls, "ShadowsocksR-Live/overtls" },
+         { ECoreType.shadowquic, "spongebob888/shadowquic" },
+         { ECoreType.mieru, "enfein/mieru" },
+-        { ECoreType.v2rayN, "2dust/v2rayN" },
++        { ECoreType.v2rayN, "ppp2020/v2rayN-custom-win64" },
+     };
+ 
+     public static readonly List<string> OtherGeoUrls =
 diff --git a/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs b/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs
 index 435de82..ac0c088 100644
 --- a/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs
@@ -13,6 +26,205 @@ index 435de82..ac0c088 100644
  }
  
  public class RoutingBasicItem
+diff --git a/v2rayN/ServiceLib/Services/CustomUpdater.cs b/v2rayN/ServiceLib/Services/CustomUpdater.cs
+new file mode 100644
+index 0000000..ed48c43
+--- /dev/null
++++ b/v2rayN/ServiceLib/Services/CustomUpdater.cs
+@@ -0,0 +1,193 @@
++using System.IO.Compression;
++using System.Net.Http;
++
++namespace ServiceLib.Services;
++
++/// <summary>
++/// 定制版自动更新：从自己的 GitHub 仓库拉取最新 Release，校验后静默替换并重启。
++/// </summary>
++public static class CustomUpdater
++{
++    private static readonly string _tag = "CustomUpdater";
++    private const string OwnerRepo = "ppp2020/v2rayN-custom-win64";
++    private const string ZipAssetName = "v2rayN-windows-64.zip";
++    private static int _started;
++
++    public static void Start()
++    {
++        if (!Utils.IsWindows() || Interlocked.Exchange(ref _started, 1) == 1)
++        {
++            return;
++        }
++        _ = Task.Run(RunLoopAsync);
++    }
++
++    private static async Task RunLoopAsync()
++    {
++        try
++        {
++            // 启动后先等一会，别和初始化抢资源
++            await Task.Delay(TimeSpan.FromSeconds(120));
++            while (true)
++            {
++                try
++                {
++                    if (await CheckAndUpdateAsync())
++                    {
++                        return;
++                    }
++                }
++                catch (Exception ex)
++                {
++                    Logging.SaveLog(_tag, ex);
++                }
++                await Task.Delay(TimeSpan.FromHours(6));
++            }
++        }
++        catch (Exception ex)
++        {
++            Logging.SaveLog(_tag, ex);
++        }
++    }
++
++    public static async Task<bool> CheckAndUpdateAsync()
++    {
++        var curVersion = SemanticVersion.ParseOrZero(Utils.GetVersionInfo());
++
++        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
++        http.DefaultRequestHeaders.UserAgent.ParseAdd("v2rayN-custom-updater/1.0");
++
++        var json = await http.GetStringAsync($"https://api.github.com/repos/{OwnerRepo}/releases/latest");
++        using var doc = JsonDocument.Parse(json);
++        var root = doc.RootElement;
++        if (root.ValueKind != JsonValueKind.Object)
++        {
++            return false;
++        }
++
++        var tag = root.TryGetProperty("tag_name", out var tagEl) ? tagEl.GetString() ?? "" : "";
++        var match = Regex.Match(tag, @"\d+\.\d+\.\d+");
++        if (!match.Success)
++        {
++            return false;
++        }
++
++        var remoteVersion = SemanticVersion.ParseOrZero(match.Value);
++        if (remoteVersion <= curVersion)
++        {
++            return false;
++        }
++
++        if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
++        {
++            return false;
++        }
++
++        string? zipUrl = null;
++        string? shaUrl = null;
++        foreach (var asset in assets.EnumerateArray())
++        {
++            var name = asset.TryGetProperty("name", out var nameEl) ? nameEl.GetString() ?? "" : "";
++            var url = asset.TryGetProperty("browser_download_url", out var urlEl) ? urlEl.GetString() : null;
++            if (url.IsNullOrEmpty())
++            {
++                continue;
++            }
++            if (name.Equals(ZipAssetName, StringComparison.OrdinalIgnoreCase))
++            {
++                zipUrl = url;
++            }
++            else if (zipUrl.IsNullOrEmpty() && name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
++            {
++                zipUrl = url;
++            }
++            else if (shaUrl.IsNullOrEmpty() && name.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
++            {
++                shaUrl = url;
++            }
++        }
++
++        if (zipUrl.IsNullOrEmpty())
++        {
++            return false;
++        }
++
++        Logging.SaveLog($"CustomUpdater: 发现新版本 {remoteVersion}（当前 {curVersion}）");
++        NoticeManager.Instance.Enqueue($"发现新版本 v{remoteVersion}，正在后台下载更新…");
++
++        var workDir = Path.Combine(Path.GetTempPath(), "v2rayN-custom-update");
++        try
++        {
++            if (Directory.Exists(workDir))
++            {
++                Directory.Delete(workDir, true);
++            }
++        }
++        catch (Exception ex)
++        {
++            Logging.SaveLog(_tag, ex);
++        }
++        Directory.CreateDirectory(workDir);
++
++        var zipPath = Path.Combine(workDir, ZipAssetName);
++        await using (var fs = File.Create(zipPath))
++        {
++            using var resp = await http.GetAsync(zipUrl, HttpCompletionOption.ResponseHeadersRead);
++            resp.EnsureSuccessStatusCode();
++            await resp.Content.CopyToAsync(fs);
++        }
++
++        if (!shaUrl.IsNullOrEmpty())
++        {
++            try
++            {
++                var shaText = await http.GetStringAsync(shaUrl);
++                var expect = Regex.Match(shaText, "[a-fA-F0-9]{64}").Value.ToLowerInvariant();
++                if (expect.Length == 64)
++                {
++                    await using var stream = File.OpenRead(zipPath);
++                    var actual = Convert.ToHexString(await SHA256.HashDataAsync(stream)).ToLowerInvariant();
++                    if (!actual.Equals(expect, StringComparison.OrdinalIgnoreCase))
++                    {
++                        Logging.SaveLog($"CustomUpdater: sha256 不匹配 expect={expect} actual={actual}");
++                        NoticeManager.Instance.Enqueue("更新包校验失败，已取消自动更新");
++                        return false;
++                    }
++                }
++            }
++            catch (Exception ex)
++            {
++                Logging.SaveLog(_tag, ex);
++            }
++        }
++
++        var pkgDir = Path.Combine(workDir, "pkg");
++        Directory.CreateDirectory(pkgDir);
++        ZipFile.ExtractToDirectory(zipPath, pkgDir, true);
++
++        var srcDir = Directory.GetDirectories(pkgDir).FirstOrDefault() ?? pkgDir;
++        var appDir = Utils.StartupPath();
++        var exePath = Utils.GetExePath();
++        var cmdPath = Path.Combine(workDir, "apply-update.cmd");
++
++        var script = $"""
++            @echo off
++            timeout /t 3 /nobreak >nul
++            robocopy "{srcDir}" "{appDir}" /E /XF guiNConfig.json *.db *.db-shm *.db-wal /R:5 /W:2 /NFL /NDL /NJH /NJS >nul
++            start "" "{exePath}"
++            del /f /q "%~f0"
++            """;
++        await File.WriteAllTextAsync(cmdPath, script, Encoding.Default);
++
++        NoticeManager.Instance.Enqueue($"已下载 v{remoteVersion}，正在重启完成更新…");
++        Process.Start(new ProcessStartInfo("cmd.exe", "/c \"" + cmdPath + "\"")
++        {
++            UseShellExecute = true,
++            CreateNoWindow = true,
++        });
++
++        await Task.Delay(1500);
++        await AppManager.Instance.AppExitAsync(true);
++        return true;
++    }
++}
 diff --git a/v2rayN/ServiceLib/Services/SpeedtestService.cs b/v2rayN/ServiceLib/Services/SpeedtestService.cs
 index 6de1d63..a5d9302 100644
 --- a/v2rayN/ServiceLib/Services/SpeedtestService.cs
@@ -148,6 +360,18 @@ index 39533a7..8b312bb 100644
      private async Task Export2ClientConfigAsync(bool blClipboard)
      {
          var item = await ConfigDbQuery.GetProfileItem(SelectedProfile.IndexId);
+diff --git a/v2rayN/v2rayN.Windows/Views/MainWindow.xaml.cs b/v2rayN/v2rayN.Windows/Views/MainWindow.xaml.cs
+index 499ec5f..f0bed7c 100644
+--- a/v2rayN/v2rayN.Windows/Views/MainWindow.xaml.cs
++++ b/v2rayN/v2rayN.Windows/Views/MainWindow.xaml.cs
+@@ -18,6 +18,7 @@ public partial class MainWindow
+         InitializeComponent();
+ 
+         _config = ConfigTextHandler.Config;
++        ServiceLib.Services.CustomUpdater.Start();
+         ThreadPool.RegisterWaitForSingleObject(App.ProgramStarted, OnProgramStarted, null, -1, false);
+ 
+         App.Current.SessionEnding += Current_SessionEnding;
 diff --git a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml
 index 59df179..2fc2598 100644
 --- a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml
