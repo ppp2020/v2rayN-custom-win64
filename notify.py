@@ -1,25 +1,9 @@
-"""GitHub Actions 构建通知：QQ 邮件（UTF-8，避免乱码）。
+"""GitHub Actions 构建通知：不发送任何邮件，只把结果写进跑批摘要。
 
 依赖环境变量：
-  SMTP_USER / SMTP_PASS / MAIL_TO  可选，缺省则不发电邮
   VERSION / STATUS / RUN_URL / DL_URL / SKIPPED
 """
 import os
-import smtplib
-import ssl
-import sys
-import urllib.parse
-import urllib.request
-from email.header import Header
-from email.mime.text import MIMEText
-from email.utils import formataddr
-
-# Windows runner 的控制台默认 cp1252，直接 print 中文会 UnicodeEncodeError
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-except Exception:  # noqa: BLE001
-    pass
 
 ver = os.environ.get("VERSION", "?")
 status = os.environ.get("STATUS", "?")
@@ -35,25 +19,15 @@ else:
 body = "版本: %s\n状态: %s\n跑批: %s\n下载: %s\n" % (ver, status, run_url, dl_url)
 if skipped == "true":
     body += "说明: 该版本已存在 Release，本次跳过编译。\n"
+
 print(body)
 
-# 1) 只发邮件，不再推 PushPlus（用户要求停用）
-
-# 2) QQ 邮件
-user = os.environ.get("SMTP_USER", "").strip()
-pwd = os.environ.get("SMTP_PASS", "").strip()
-to = (os.environ.get("MAIL_TO", "").strip() or user)
-if user and pwd and to:
-    msg = MIMEText(body, "plain", "utf-8")
-    msg["Subject"] = Header(title, "utf-8")
-    msg["From"] = formataddr((str(Header("v2rayN 自动编译", "utf-8")), user))
-    msg["To"] = to
+summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+if summary:
     try:
-        ctx = ssl.create_default_context()
-        with smtplib.SMTP_SSL("smtp.qq.com", 465, timeout=60, context=ctx) as s:
-            s.login(user, pwd)
-            s.sendmail(user, [x.strip() for x in to.split(",") if x.strip()], msg.as_string())
-        print("mail sent ->", to)
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write("## %s\n\n```\n%s```\n" % (title, body))
     except Exception as e:  # noqa: BLE001
-        print("mail failed:", repr(e))
-        sys.exit(0)
+        print("summary failed:", repr(e))
+
+print("notify: 仅写入跑批摘要，未发送邮件")
