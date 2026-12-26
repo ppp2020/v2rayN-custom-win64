@@ -34,11 +34,12 @@ index 435de82..c0f706c 100644
  public class RoutingBasicItem
 diff --git a/v2rayN/ServiceLib/Services/CustomUpdater.cs b/v2rayN/ServiceLib/Services/CustomUpdater.cs
 new file mode 100644
-index 0000000..ed48c43
+index 0000000..86f1648
 --- /dev/null
 +++ b/v2rayN/ServiceLib/Services/CustomUpdater.cs
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,253 @@
 +using System.IO.Compression;
++using System.Reflection;
 +using System.Net.Http;
 +
 +namespace ServiceLib.Services;
@@ -92,7 +93,8 @@ index 0000000..ed48c43
 +
 +    public static async Task<bool> CheckAndUpdateAsync()
 +    {
-+        var curVersion = SemanticVersion.ParseOrZero(Utils.GetVersionInfo());
++        // 定制：本地版本取 4 段（含编译编号），如 8.0.6.202612261930
++        var curVersion = GetAppVersion4();
 +
 +        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
 +        http.DefaultRequestHeaders.UserAgent.ParseAdd("v2rayN-custom-updater/1.0");
@@ -106,14 +108,14 @@ index 0000000..ed48c43
 +        }
 +
 +        var tag = root.TryGetProperty("tag_name", out var tagEl) ? tagEl.GetString() ?? "" : "";
-+        var match = Regex.Match(tag, @"\d+\.\d+\.\d+");
++        var match = Regex.Match(tag, @"\d+\.\d+\.\d+(?:\.\d+)?");
 +        if (!match.Success)
 +        {
 +            return false;
 +        }
 +
-+        var remoteVersion = SemanticVersion.ParseOrZero(match.Value);
-+        if (remoteVersion <= curVersion)
++        var remoteVersion = match.Value;
++        if (CompareVersion(remoteVersion, curVersion) <= 0)
 +        {
 +            return false;
 +        }
@@ -125,6 +127,9 @@ index 0000000..ed48c43
 +
 +        string? zipUrl = null;
 +        string? shaUrl = null;
++        string? patchUrl = null;
++        // 定制：增量补丁命名 patch-from-<当前版本>.zip，只含相对上一版变动的文件
++        var patchName = $"patch-from-{curVersion}.zip";
 +        foreach (var asset in assets.EnumerateArray())
 +        {
 +            var name = asset.TryGetProperty("name", out var nameEl) ? nameEl.GetString() ?? "" : "";
@@ -133,11 +138,18 @@ index 0000000..ed48c43
 +            {
 +                continue;
 +            }
-+            if (name.Equals(ZipAssetName, StringComparison.OrdinalIgnoreCase))
++
++            if (name.Equals(patchName, StringComparison.OrdinalIgnoreCase))
++            {
++                patchUrl = url;
++            }
++            else if (name.Equals(ZipAssetName, StringComparison.OrdinalIgnoreCase))
 +            {
 +                zipUrl = url;
 +            }
-+            else if (zipUrl.IsNullOrEmpty() && name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
++            else if (zipUrl.IsNullOrEmpty()
++                     && name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
++                     && !name.StartsWith("patch-from-", StringComparison.OrdinalIgnoreCase))
 +            {
 +                zipUrl = url;
 +            }
@@ -147,13 +159,16 @@ index 0000000..ed48c43
 +            }
 +        }
 +
-+        if (zipUrl.IsNullOrEmpty())
++        var usePatch = !patchUrl.IsNullOrEmpty();
++        if (!usePatch && zipUrl.IsNullOrEmpty())
 +        {
 +            return false;
 +        }
 +
-+        Logging.SaveLog($"CustomUpdater: 发现新版本 {remoteVersion}（当前 {curVersion}）");
-+        NoticeManager.Instance.Enqueue($"发现新版本 v{remoteVersion}，正在后台下载更新…");
++        Logging.SaveLog($"CustomUpdater: 发现新版本 {remoteVersion}（当前 {curVersion}），增量={usePatch}");
++        NoticeManager.Instance.Enqueue(usePatch
++            ? $"发现新版本 v{remoteVersion}，正在后台下载增量更新…"
++            : $"发现新版本 v{remoteVersion}，正在后台下载完整更新…");
 +
 +        var workDir = Path.Combine(Path.GetTempPath(), "v2rayN-custom-update");
 +        try
@@ -169,15 +184,15 @@ index 0000000..ed48c43
 +        }
 +        Directory.CreateDirectory(workDir);
 +
-+        var zipPath = Path.Combine(workDir, ZipAssetName);
++        var zipPath = Path.Combine(workDir, usePatch ? patchName : ZipAssetName);
 +        await using (var fs = File.Create(zipPath))
 +        {
-+            using var resp = await http.GetAsync(zipUrl, HttpCompletionOption.ResponseHeadersRead);
++            using var resp = await http.GetAsync(usePatch ? patchUrl : zipUrl, HttpCompletionOption.ResponseHeadersRead);
 +            resp.EnsureSuccessStatusCode();
 +            await resp.Content.CopyToAsync(fs);
 +        }
 +
-+        if (!shaUrl.IsNullOrEmpty())
++        if (!usePatch && !shaUrl.IsNullOrEmpty())
 +        {
 +            try
 +            {
@@ -205,7 +220,8 @@ index 0000000..ed48c43
 +        Directory.CreateDirectory(pkgDir);
 +        ZipFile.ExtractToDirectory(zipPath, pkgDir, true);
 +
-+        var srcDir = Directory.GetDirectories(pkgDir).FirstOrDefault() ?? pkgDir;
++        // 整包第一层是 v2rayN-x.y.z-custom-win64 目录，增量补丁的文件直接在根
++        var srcDir = usePatch ? pkgDir : Directory.GetDirectories(pkgDir).FirstOrDefault() ?? pkgDir;
 +        var appDir = Utils.StartupPath();
 +        var exePath = Utils.GetExePath();
 +        var cmdPath = Path.Combine(workDir, "apply-update.cmd");
@@ -219,7 +235,9 @@ index 0000000..ed48c43
 +            """;
 +        await File.WriteAllTextAsync(cmdPath, script, Encoding.Default);
 +
-+        NoticeManager.Instance.Enqueue($"已下载 v{remoteVersion}，正在重启完成更新…");
++        NoticeManager.Instance.Enqueue(usePatch
++            ? $"已下载 v{remoteVersion} 增量包，正在重启完成更新…"
++            : $"已下载 v{remoteVersion}，正在重启完成更新…");
 +        Process.Start(new ProcessStartInfo("cmd.exe", "/c \"" + cmdPath + "\"")
 +        {
 +            UseShellExecute = true,
@@ -229,6 +247,48 @@ index 0000000..ed48c43
 +        await Task.Delay(1500);
 +        await AppManager.Instance.AppExitAsync(true);
 +        return true;
++    }
++
++    /// <summary>定制：读当前版本（含编译编号），如 8.0.6.202612261930。</summary>
++    private static string GetAppVersion4()
++    {
++        try
++        {
++            var asm = Assembly.GetExecutingAssembly();
++            var info = asm?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
++            var match = Regex.Match(info ?? string.Empty, @"\d+\.\d+\.\d+(?:\.\d+)?");
++            if (match.Success)
++            {
++                return match.Value;
++            }
++
++            var ver = asm?.GetName()?.Version;
++            return ver is null ? "0.0.0.0" : $"{ver.Major}.{ver.Minor}.{ver.Build}.{Math.Max(ver.Revision, 0)}";
++        }
++        catch (Exception ex)
++        {
++            Logging.SaveLog(_tag, ex);
++            return "0.0.0.0";
++        }
++    }
++
++    /// <summary>定制：按段落比较版本号，缺位补 0。</summary>
++    private static int CompareVersion(string? left, string? right)
++    {
++        var pa = (left ?? "").Split('.');
++        var pb = (right ?? "").Split('.');
++        var len = Math.Max(pa.Length, pb.Length);
++        for (var i = 0; i < len; i++)
++        {
++            int.TryParse(i < pa.Length ? pa[i] : "0", out var x);
++            int.TryParse(i < pb.Length ? pb[i] : "0", out var y);
++            if (x != y)
++            {
++                return x > y ? 1 : -1;
++            }
++        }
++
++        return 0;
 +    }
 +}
 diff --git a/v2rayN/ServiceLib/Services/SpeedtestService.cs b/v2rayN/ServiceLib/Services/SpeedtestService.cs
@@ -330,7 +390,7 @@ index 6de1d63..23294e0 100644
          var url = _config.SpeedTestItem.SpeedTestUrl;
          var timeout = _config.SpeedTestItem.SpeedTestTimeout;
 diff --git a/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs b/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
-index 39533a7..cb9b31a 100644
+index 39533a7..43c8f8b 100644
 --- a/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
 +++ b/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
 @@ -18,10 +18,15 @@ public partial class ProfilesViewModel : MyReactiveObject
@@ -349,26 +409,28 @@ index 39533a7..cb9b31a 100644
      #region ObservableCollection
  
      public BulkObservableCollection<ProfileItemModel> ProfileItems { get; } = [];
-@@ -76,6 +81,10 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -76,6 +81,11 @@ public partial class ProfilesViewModel : MyReactiveObject
      public ReactiveCommand<RxVoid, RxVoid> SortServerResultCmd { get; }
      public ReactiveCommand<RxVoid, RxVoid> RemoveInvalidServerResultCmd { get; }
      public ReactiveCommand<RxVoid, RxVoid> FastRealPingCmd { get; }
 +    public ReactiveCommand<RxVoid, RxVoid> ToggleExcludeRealPingCmd { get; }
++    public ReactiveCommand<RxVoid, RxVoid> ToggleShowAllNodesCmd { get; }
 +
 +    /// <summary>定制：被排除测试的节点在延迟列显示的标记</summary>
 +    public const string ExcludeTag = "已排除";
  
      //servers export
      public ReactiveCommand<RxVoid, RxVoid> Export2ClientConfigCmd { get; }
-@@ -176,6 +185,7 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -176,6 +186,8 @@ public partial class ProfilesViewModel : MyReactiveObject
          {
              await ServerSpeedtest(ESpeedActionType.FastRealping);
          });
 +        ToggleExcludeRealPingCmd = ReactiveCommand.CreateFromTask(ToggleExcludeRealPing, canEditRemove);
++        ToggleShowAllNodesCmd = ReactiveCommand.CreateFromTask(ToggleShowAllNodes);
          MixedTestServerCmd = ReactiveCommand.CreateFromTask(async () =>
          {
              await ServerSpeedtest(ESpeedActionType.Mixedtest);
-@@ -251,6 +261,20 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -251,6 +263,20 @@ public partial class ProfilesViewModel : MyReactiveObject
  
          #endregion AppEvents
  
@@ -389,7 +451,7 @@ index 39533a7..cb9b31a 100644
          _ = Init();
      }
  
-@@ -284,13 +308,27 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -284,13 +310,27 @@ public partial class ProfilesViewModel : MyReactiveObject
          var item = ProfileItems.FirstOrDefault(it => it.IndexId == result.IndexId);
          if (item == null)
          {
@@ -417,7 +479,7 @@ index 39533a7..cb9b31a 100644
          }
          if (result.Speed.IsNotEmpty())
          {
-@@ -426,7 +464,7 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -426,7 +466,7 @@ public partial class ProfilesViewModel : MyReactiveObject
                          Sort = t33?.Sort ?? 0,
                          Delay = t33?.Delay ?? 0,
                          Speed = t33?.Speed ?? 0,
@@ -426,7 +488,7 @@ index 39533a7..cb9b31a 100644
                          SpeedVal = t33?.Speed > 0 ? $"{t33?.Speed}" : t33?.Message ?? string.Empty,
                          IpInfo = t33?.IpInfo ?? string.Empty,
                          TodayDown = t22 == null ? "" : Utils.HumanFy(t22.TodayDown),
-@@ -435,6 +473,12 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -435,6 +475,12 @@ public partial class ProfilesViewModel : MyReactiveObject
                          TotalUp = t22 == null ? "" : Utils.HumanFy(t22.TotalUp)
                      }).OrderBy(t => t.Sort).ToList();
  
@@ -439,7 +501,7 @@ index 39533a7..cb9b31a 100644
          return lstModel;
      }
  
-@@ -746,17 +790,30 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -746,17 +792,30 @@ public partial class ProfilesViewModel : MyReactiveObject
          }
      }
  
@@ -473,7 +535,7 @@ index 39533a7..cb9b31a 100644
          }
          else
          {
-@@ -776,6 +833,10 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -776,6 +835,10 @@ public partial class ProfilesViewModel : MyReactiveObject
              });
              await Task.CompletedTask;
          });
@@ -484,7 +546,7 @@ index 39533a7..cb9b31a 100644
          _speedtestService?.RunLoop(actionType, lstSelected);
      }
  
-@@ -784,6 +845,138 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -784,6 +847,152 @@ public partial class ProfilesViewModel : MyReactiveObject
          _speedtestService?.ExitLoop();
      }
  
@@ -530,6 +592,20 @@ index 39533a7..cb9b31a 100644
 +        {
 +            NoticeManager.Instance.Enqueue($"已恢复 {restoreCount} 个节点参与测试");
 +        }
++    }
++
++    /// <summary>
++    /// 定制：右键“显示全部连接”。切换是否隐藏测试失败的节点，切换后立即刷新列表。
++    /// </summary>
++    private async Task ToggleShowAllNodes()
++    {
++        _config.SpeedTestItem.HideFailedNodes = !_config.SpeedTestItem.HideFailedNodes;
++        await ConfigTextHandler.SaveConfig();
++        await RefreshServers();
++
++        NoticeManager.Instance.Enqueue(_config.SpeedTestItem.HideFailedNodes
++            ? "已切换为：只显示测试成功的节点"
++            : "已显示全部连接（包括测试失败的）");
 +    }
 +
 +    private bool IsExcludeRealPing(string? indexId)
@@ -636,7 +712,7 @@ index 499ec5f..f0bed7c 100644
  
          App.Current.SessionEnding += Current_SessionEnding;
 diff --git a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml
-index 59df179..e7c4563 100644
+index 59df179..237f8cd 100644
 --- a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml
 +++ b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml
 @@ -88,6 +88,14 @@
@@ -654,7 +730,7 @@ index 59df179..e7c4563 100644
                  <Button
                      x:Name="menuMixedTestServer"
                      Width="30"
-@@ -172,6 +180,10 @@
+@@ -172,6 +180,14 @@
                              Height="{StaticResource MenuItemHeight}"
                              Header="{x:Static resx:ResUI.menuSpeedServer}"
                              InputGestureText="Ctrl+T" />
@@ -662,18 +738,23 @@ index 59df179..e7c4563 100644
 +                            x:Name="menuToggleExcludeRealPing"
 +                            Height="{StaticResource MenuItemHeight}"
 +                            Header="排除/恢复测试连接" />
++                        <MenuItem
++                            x:Name="menuShowAllNodes"
++                            Height="{StaticResource MenuItemHeight}"
++                            Header="显示全部连接（含测试失败的）" />
                          <MenuItem
                              x:Name="menuSortServerResult"
                              Height="{StaticResource MenuItemHeight}"
 diff --git a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs
-index aa6cccc..a59db14 100644
+index aa6cccc..5ab8f96 100644
 --- a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs
 +++ b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs
-@@ -72,9 +72,11 @@ public partial class ProfilesView
+@@ -72,9 +72,12 @@ public partial class ProfilesView
              this.BindCommand(ViewModel, vm => vm.RealPingServerCmd, v => v.menuRealPingServer).DisposeWith(disposables);
              this.BindCommand(ViewModel, vm => vm.UdpTestServerCmd, v => v.menuUdpTestServer).DisposeWith(disposables);
              this.BindCommand(ViewModel, vm => vm.SpeedServerCmd, v => v.menuSpeedServer).DisposeWith(disposables);
 +            this.BindCommand(ViewModel, vm => vm.ToggleExcludeRealPingCmd, v => v.menuToggleExcludeRealPing).DisposeWith(disposables);
++            this.BindCommand(ViewModel, vm => vm.ToggleShowAllNodesCmd, v => v.menuShowAllNodes).DisposeWith(disposables);
              this.BindCommand(ViewModel, vm => vm.SortServerResultCmd, v => v.menuSortServerResult).DisposeWith(disposables);
              this.BindCommand(ViewModel, vm => vm.RemoveInvalidServerResultCmd, v => v.menuRemoveInvalidServerResult).DisposeWith(disposables);
              this.BindCommand(ViewModel, vm => vm.FastRealPingCmd, v => v.btnFastRealPing).DisposeWith(disposables);
@@ -681,7 +762,7 @@ index aa6cccc..a59db14 100644
  
              //servers export
              this.BindCommand(ViewModel, vm => vm.Export2ClientConfigCmd, v => v.menuExport2ClientConfig).DisposeWith(disposables);
-@@ -358,6 +360,9 @@ public partial class ProfilesView
+@@ -358,6 +361,9 @@ public partial class ProfilesView
                      }
                  }
              }
@@ -691,7 +772,7 @@ index aa6cccc..a59db14 100644
          }
          catch (Exception ex)
          {
-@@ -365,6 +370,27 @@ public partial class ProfilesView
+@@ -365,6 +371,27 @@ public partial class ProfilesView
          }
      }
  
