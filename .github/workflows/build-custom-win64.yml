@@ -195,13 +195,10 @@ jobs:
           改动：① 后台每 10 秒逐个串行测试全部节点的真连接延迟，工具栏秒表按钮可开关；② 只显示测通的节点，失败隐藏但继续重测；③ 右键排除/恢复测试连接；④ 右键显示全部连接；⑤ 状态栏精简为 6 列；⑥ 自动更新优先用增量补丁 patch-from-<旧版本>.zip，找不到才下整包。
           基于 GitHub Actions 自动构建（windows-latest / .NET 10 / self-contained win-x64）。"
 
-      - name: 通知（邮件）
+      - name: 结果写入跑批摘要（不发邮件）
         if: always()
         shell: bash
         env:
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASS: ${{ secrets.SMTP_PASS }}
-          MAIL_TO: ${{ secrets.MAIL_TO }}
           VERSION: ${{ steps.ver.outputs.full }}
           STATUS: ${{ job.status }}
           SKIPPED: ${{ steps.skip.outputs.exists }}
