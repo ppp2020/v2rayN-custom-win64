@@ -9,6 +9,11 @@ on:
         description: "上游 ref（默认 master，也可以填 tag）"
         required: false
         default: master
+      force:
+        description: "强制重建（上游版本没变也编译，并生成增量补丁）"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -55,7 +60,11 @@ jobs:
         run: |
           v="${{ steps.ver.outputs.version }}"
           tags=$(gh release list -R "${{ github.repository }}" --limit 200 --json tagName -q '.[].tagName' 2>/dev/null || true)
-          if printf '%s\n' "$tags" | grep -qx "$v" || printf '%s\n' "$tags" | grep -q "^${v}\."; then
+          force="${{ github.event.inputs.force }}"
+          if [ "$force" = "true" ]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "强制重建：忽略已有发布"
+          elif printf '%s\n' "$tags" | grep -qx "$v" || printf '%s\n' "$tags" | grep -q "^${v}\."; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "上游版本 $v 已有发布，跳过编译"
           else
