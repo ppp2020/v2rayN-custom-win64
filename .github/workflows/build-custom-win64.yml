@@ -51,7 +51,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          tag="custom-${{ steps.ver.outputs.version }}"
+          tag="${{ steps.ver.outputs.version }}"
           if gh release view "$tag" -R "${{ github.repository }}" >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "release $tag 已存在，跳过编译"
@@ -106,12 +106,14 @@ jobs:
           Get-ChildItem -Path $dir -Recurse -Include *.pdb | Remove-Item -Force
           @"
           v2rayN $v 定制版（win-x64，自包含单文件）
-          改动：后台每 10 秒自动对全部节点做一轮真连接延迟测试；工具栏秒表按钮可开关（默认开）。
+          改动：
+          1) 后台每 10 秒自动对全部节点做一轮真连接延迟测试；工具栏秒表按钮可开关（默认开）。
+          2) 自动更新：从 https://github.com/ppp2020/v2rayN-custom-win64 检查新版本，自动下载、校验、替换并重启。
           其他与官方一致，解压后运行 v2rayN.exe。
           "@ | Set-Content -Path "$dir\使用说明.txt" -Encoding utf8
-          Compress-Archive -Path $dir -DestinationPath "$dir.zip" -CompressionLevel Fastest
-          $h = (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower()
-          "$h  $dir.zip" | Set-Content "$dir.zip.sha256" -Encoding ascii
+          Compress-Archive -Path $dir -DestinationPath "v2rayN-windows-64.zip" -CompressionLevel Fastest
+          $h = (Get-FileHash "v2rayN-windows-64.zip" -Algorithm SHA256).Hash.ToLower()
+          "$h  v2rayN-windows-64.zip" | Set-Content "v2rayN-windows-64.zip.sha256" -Encoding ascii
           echo "sha256=$h"
 
       - name: 发布 Release
@@ -122,15 +124,15 @@ jobs:
         run: |
           set -euo pipefail
           v="${{ steps.ver.outputs.version }}"
-          tag="custom-$v"
-          gh release create "$tag" \
-            "v2rayN-$v-custom-win64.zip" \
-            "v2rayN-$v-custom-win64.zip.sha256" \
+          gh release create "$v" \
+            "v2rayN-windows-64.zip" \
+            "v2rayN-windows-64.zip.sha256" \
             -R "${{ github.repository }}" \
-            --title "v2rayN $v 定制版（全节点自动测延迟）" \
+            --title "v2rayN $v 定制版（全节点自动测延迟 + 自动更新）" \
             --notes "上游 ${{ steps.ver.outputs.ref }} 版本 $v + 定制补丁。
-          改动：后台每 10 秒自动测试全部节点的真连接延迟，工具栏秒表按钮可开关。
-          基于 GitHub Actions 自动构建（windows-latest / .NET 10 / self-contained win-x64）。"
+          改动：① 后台每 10 秒自动测试全部节点的真连接延迟，工具栏秒表按钮可开关；② 自动更新，检查本仓库最新 Release 并静默替换重启。
+          基于 GitHub Actions 自动构建（windows-latest / .NET 10 / self-contained win-x64）。
+          客户端「检查更新」已指向本仓库，下载的就是这个包。"
 
       - name: 通知（PushPlus）
         if: always()
@@ -151,7 +153,7 @@ jobs:
           content="版本: $v
           状态: ${{ job.status }}
           跑批: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          下载: https://github.com/${{ github.repository }}/releases/tag/custom-$v"
+          下载: https://github.com/${{ github.repository }}/releases/tag/$v"
           if [ -n "$TOKEN" ]; then
             curl -s -X POST "https://www.pushplus.plus/send" \
               -d "token=$TOKEN" \
