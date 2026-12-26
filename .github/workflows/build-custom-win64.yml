@@ -99,7 +99,19 @@ jobs:
         run: |
           $v = "${{ steps.ver.outputs.version }}"
           $dir = "v2rayN-$v-custom-win64"
-          Invoke-WebRequest -Uri "$env:CORES" -OutFile cores.zip
+          # 官方内核包走 GitHub raw，偶发 503/超时，做退避重试
+          $ok = $false
+          for ($i = 1; $i -le 8; $i++) {
+            try {
+              Invoke-WebRequest -Uri "$env:CORES" -OutFile cores.zip -TimeoutSec 600
+              if ((Get-Item cores.zip).Length -gt 10000000) { $ok = $true; break }
+              Write-Host "内核包体积异常：$((Get-Item cores.zip).Length)"
+            } catch {
+              Write-Host "第 $i 次下载内核失败：$($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds ([Math]::Min(10 * $i, 60))
+          }
+          if (-not $ok) { throw "官方内核包多次下载失败" }
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Expand-Archive -Path cores.zip -DestinationPath $dir -Force
           Copy-Item -Path out\* -Destination $dir -Recurse -Force
@@ -108,7 +120,11 @@ jobs:
           v2rayN $v 定制版（win-x64，自包含单文件）
           改动：
           1) 后台每 10 秒自动对全部节点做一轮真连接延迟测试；工具栏秒表按钮可开关（默认开）。
-          2) 自动更新：从 https://github.com/ppp2020/v2rayN-custom-win64 检查新版本，自动下载、校验、替换并重启。
+          2) 测试逐个串行进行，测完一个显示一个；开测不再清空旧结果，也不显示“测试中”。
+          3) 只显示测通的节点：失败/超时的暂时隐藏，后台继续重测，测通后自动重新出现。
+          4) 节点右键“排除/恢复测试连接”：排除后永久不参与全量测试（延迟列显示“已排除”）。
+          5) 状态栏只保留 类型/别名/地址/延迟/今日下载/总下载，其余列隐藏。
+          6) 自动更新：从 https://github.com/ppp2020/v2rayN-custom-win64 检查新版本，自动下载、校验、替换并重启。
           其他与官方一致，解压后运行 v2rayN.exe。
           "@ | Set-Content -Path "$dir\使用说明.txt" -Encoding utf8
           Compress-Archive -Path $dir -DestinationPath "v2rayN-windows-64.zip" -CompressionLevel Fastest
