@@ -75,10 +75,10 @@ index 4144bef..70498f0 100644
  
      public static readonly List<string> OtherGeoUrls =
 diff --git a/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs b/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs
-index 435de82..c0f706c 100644
+index 435de82..8b99fc1 100644
 --- a/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs
 +++ b/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs
-@@ -160,6 +160,16 @@ public class SpeedTestItem
+@@ -160,6 +160,19 @@ public class SpeedTestItem
      public string UdpTestTarget { get; set; }
      public int? SpeedTestPageSize { get; set; }
      public int? SpeedTestDelayInterval { get; set; }
@@ -92,6 +92,9 @@ index 435de82..c0f706c 100644
 +
 +    // 只显示测试成功的节点：失败/超时的节点暂时从列表隐藏，后台继续重测，成功后自动重新出现
 +    public bool HideFailedNodes { get; set; } = true;
++
++    // 定制：当前节点测速失败时，自动切换到下一个测通的可用节点
++    public bool AutoFailoverEnabled { get; set; } = true;
  }
  
  public class RoutingBasicItem
@@ -464,7 +467,7 @@ index 6de1d63..fe7b9e5 100644
          var url = _config.SpeedTestItem.SpeedTestUrl;
          var timeout = _config.SpeedTestItem.SpeedTestTimeout;
 diff --git a/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs b/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
-index 39533a7..c9d8e6a 100644
+index 39533a7..d2e0298 100644
 --- a/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
 +++ b/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
 @@ -18,10 +18,15 @@ public partial class ProfilesViewModel : MyReactiveObject
@@ -522,7 +525,102 @@ index 39533a7..c9d8e6a 100644
          _ = Init();
      }
  
-@@ -284,13 +307,27 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -273,6 +296,94 @@ public partial class ProfilesViewModel : MyReactiveObject
+         ReloadRequested.Publish();
+     }
+ 
++    // 定制：自动故障转移的状态位，防止并发重复切换
++    private int _failoverRunning;
++
++    /// <summary>
++    /// 定制：当前节点测速失败时，按排序找下一个测通的节点并切换过去。
++    /// 只测不切的情况由 ConfigItems.SpeedTestItem.AutoFailoverEnabled 控制。
++    /// </summary>
++    private async Task AutoFailoverAsync(string failedIndexId)
++    {
++        if (Interlocked.Exchange(ref _failoverRunning, 1) == 1)
++        {
++            return;
++        }
++        try
++        {
++            // 等这一轮测速跑完再切，避免切换内核和测速互相干扰
++            await Task.Delay(TimeSpan.FromSeconds(5));
++            if (_config.IndexId != failedIndexId)
++            {
++                return;
++            }
++
++            var lstAll = await ConfigDbQuery.ProfileModels(_config.SubIndexId, _serverFilter);
++            if (lstAll is null || lstAll.Count == 0)
++            {
++                return;
++            }
++
++            var ordered = lstAll.Where(t => t != null).OrderBy(t => t.Sort).ToList();
++            var pos = ordered.FindIndex(t => t.IndexId == failedIndexId);
++            var start = pos < 0 ? 0 : pos;
++
++            ProfileItemModel? next = null;
++            for (var step = 1; step <= ordered.Count; step++)
++            {
++                var cand = ordered[(start + step) % ordered.Count];
++                if (cand.IndexId == failedIndexId || IsExcludeRealPing(cand.IndexId))
++                {
++                    continue;
++                }
++                if (cand.Delay > 0)
++                {
++                    next = cand;
++                    break;
++                }
++            }
++
++            if (next is null)
++            {
++                NoticeManager.Instance.Enqueue("当前节点不可用，但没有找到其他可用节点");
++                return;
++            }
++
++            var remarks = next.Remarks.IsNullOrEmpty() ? next.IndexId : next.Remarks;
++            if (await ConfigTextHandler.SetDefaultServerIndex(next.IndexId) == 0)
++            {
++                NoticeManager.Instance.Enqueue($"当前节点不可用，已自动切换到 {remarks}");
++                Logging.SaveLog($"AutoFailover: {failedIndexId} 失败，切换到 {next.IndexId}({remarks})");
++                await RefreshServers();
++                Reload();
++            }
++        }
++        catch (Exception ex)
++        {
++            Logging.SaveLog("AutoFailover", ex);
++        }
++        finally
++        {
++            Interlocked.Exchange(ref _failoverRunning, 0);
++        }
++    }
++
++    /// <summary>
++    /// 定制：这次失败的是不是"正在使用的节点"，是就触发自动切换。
++    /// </summary>
++    private void TryAutoFailover(SpeedTestResult result, int delay)
++    {
++        if (!_config.SpeedTestItem.AutoFailoverEnabled)
++        {
++            return;
++        }
++        if (delay >= 0 || result.IndexId.IsNullOrEmpty() || result.IndexId != _config.IndexId)
++        {
++            return;
++        }
++        _ = AutoFailoverAsync(result.IndexId);
++    }
++
+     public async Task SetSpeedTestResult(SpeedTestResult result)
+     {
+         if (result.IndexId.IsNullOrEmpty())
+@@ -284,13 +395,34 @@ public partial class ProfilesViewModel : MyReactiveObject
          var item = ProfileItems.FirstOrDefault(it => it.IndexId == result.IndexId);
          if (item == null)
          {
@@ -532,6 +630,11 @@ index 39533a7..c9d8e6a 100644
 +                && result.Delay.ToInt() > 0)
 +            {
 +                _needRefreshServers = true;
++            }
++            // 定制：当前节点已被隐藏时测速仍失败，同样要触发自动切换
++            if (result.Delay.IsNotEmpty())
++            {
++                TryAutoFailover(result, result.Delay.ToInt());
 +            }
              return;
          }
@@ -547,10 +650,29 @@ index 39533a7..c9d8e6a 100644
 +            {
 +                _needRefreshServers = true;
 +            }
++            // 定制：正在使用的节点测速失败，自动切到下一个可用节点
++            TryAutoFailover(result, item.Delay);
          }
          if (result.Speed.IsNotEmpty())
          {
-@@ -426,7 +463,7 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -374,7 +506,15 @@ public partial class ProfilesViewModel : MyReactiveObject
+                 _pendingSelectIndexId = null;
+             }
+             selected ??= lstModel.FirstOrDefault(t => t.IndexId == _config.IndexId);
+-            SelectedProfile = selected ?? lstModel.First();
++            if (selected != null)
++            {
++                SelectedProfile = selected;
++            }
++            else
++            {
++                // 定制：当前节点被隐藏时保持"无选中"，不要顶替成第一行，避免误以为已经自动切换
++                SelectedProfile = null;
++            }
+         }
+ 
+         await DispatcherRefreshServersBizInteraction.HandleSafe(RxVoid.Default);
+@@ -426,7 +566,7 @@ public partial class ProfilesViewModel : MyReactiveObject
                          Sort = t33?.Sort ?? 0,
                          Delay = t33?.Delay ?? 0,
                          Speed = t33?.Speed ?? 0,
@@ -559,7 +681,7 @@ index 39533a7..c9d8e6a 100644
                          SpeedVal = t33?.Speed > 0 ? $"{t33?.Speed}" : t33?.Message ?? string.Empty,
                          IpInfo = t33?.IpInfo ?? string.Empty,
                          TodayDown = t22 == null ? "" : Utils.HumanFy(t22.TodayDown),
-@@ -435,6 +472,12 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -435,6 +575,12 @@ public partial class ProfilesViewModel : MyReactiveObject
                          TotalUp = t22 == null ? "" : Utils.HumanFy(t22.TotalUp)
                      }).OrderBy(t => t.Sort).ToList();
  
@@ -572,7 +694,7 @@ index 39533a7..c9d8e6a 100644
          return lstModel;
      }
  
-@@ -746,17 +789,30 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -746,17 +892,30 @@ public partial class ProfilesViewModel : MyReactiveObject
          }
      }
  
@@ -606,7 +728,7 @@ index 39533a7..c9d8e6a 100644
          }
          else
          {
-@@ -776,6 +832,10 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -776,6 +935,10 @@ public partial class ProfilesViewModel : MyReactiveObject
              });
              await Task.CompletedTask;
          });
@@ -617,7 +739,7 @@ index 39533a7..c9d8e6a 100644
          _speedtestService?.RunLoop(actionType, lstSelected);
      }
  
-@@ -784,6 +844,152 @@ public partial class ProfilesViewModel : MyReactiveObject
+@@ -784,6 +947,152 @@ public partial class ProfilesViewModel : MyReactiveObject
          _speedtestService?.ExitLoop();
      }
  
