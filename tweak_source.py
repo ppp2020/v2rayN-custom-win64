@@ -2,32 +2,43 @@ import os
 import sys
 
 """
-编译前对 CustomUpdater.cs 做增强（幂等）：
-1) 优先通过本机 v2rayN 的 HTTP 代理端口（127.0.0.1:10101）访问 GitHub，
-   探测不到就退回直连，避免国内直连太慢导致下载超时、更新静默失败；
-2) 下载超时从 120 秒放宽到 600 秒，整包更新也能下完。
-可用环境变量 V2RAYN_UPD_PROXY 指定端口。
+编译前增强 CustomUpdater.cs（幂等，纯英文输出，避免 Windows runner 编码问题）：
+1) 走本机 v2rayN HTTP 代理端口（默认 10101，可用 V2RAYN_UPD_PROXY 指定）探测，
+   探测不到就直连；下载超时放宽到 600 秒；
+2) 下载换用实测最快的加速镜像（cdn.gh-proxy.com / gh-proxy.cc），
+   镜像直连、不走代理，失败自动回退直连；
+3) 校验下载内容的 ZIP 魔数，防止镜像返回错误页被当成安装包。
 """
 
 PATH = "v2rayN/ServiceLib/Services/CustomUpdater.cs"
 PORT = os.environ.get("V2RAYN_UPD_PROXY", "10101")
 
 if not os.path.exists(PATH):
-    print("tweak: 未找到 %s，跳过" % PATH)
+    print("tweak: CustomUpdater.cs not found, skip")
     sys.exit(0)
 
 src = open(PATH, encoding="utf-8").read()
 orig = src
+report = []
 
+# ---- 1) using System.Net.Sockets ----
 if "using System.Net.Sockets;" not in src:
-    src = src.replace("using System.Net;", "using System.Net;\nusing System.Net.Sockets;", 1)
+    if "using System.Net;" in src:
+        src = src.replace("using System.Net;", "using System.Net;\nusing System.Net.Sockets;", 1)
+        report.append("sockets-using")
+    else:
+        print("tweak: no 'using System.Net;' anchor, abort")
+        sys.exit(1)
 
+# ---- 2) HttpClient 构造 -> CreateHttp() ----
 old_ctor = "using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };"
 if old_ctor in src:
     src = src.replace(old_ctor, "using var http = CreateHttp();")
+    report.append("http-client")
 
+# ---- 3) 插入 CreateHttp ----
 if "private static HttpClient CreateHttp" not in src:
-    helper = '''    /// <summary>定制：优先走本机 v2rayN 的 HTTP 代理，探测不到就直连。</summary>
+    helper = '''    /// <summary>custom: prefer local v2rayN HTTP proxy port, fall back to direct.</summary>
     private static HttpClient CreateHttp()
     {
         var handler = new HttpClientHandler();
@@ -51,12 +62,11 @@ if "private static HttpClient CreateHttp" not in src:
             {
                 handler.Proxy = new WebProxy("http://127.0.0.1:" + port) { BypassProxyOnLocal = true };
                 handler.UseProxy = true;
-                Logging.SaveLog("CustomUpdater: 通过本机代理端口 " + port + " 访问 GitHub");
+                Logging.SaveLog("CustomUpdater: using local proxy port " + port);
             }
         }
         catch
         {
-            // 代理不可用就走直连
         }
         return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(600) };
     }
@@ -65,12 +75,107 @@ if "private static HttpClient CreateHttp" not in src:
     anchor = "    public static async Task<bool> CheckAndUpdateAsync()"
     if anchor in src:
         src = src.replace(anchor, helper + anchor, 1)
+        report.append("create-http")
     else:
-        print("tweak: 未找到 CheckAndUpdateAsync 锚点，不做注入")
-        src = orig
+        print("tweak: anchor CheckAndUpdateAsync not found, abort")
+        sys.exit(1)
+
+# ---- 4) 下载逻辑改为多源镜像 ----
+old_dl = '''        var zipPath = Path.Combine(workDir, usePatch ? patchName : ZipAssetName);
+        await using (var fs = File.Create(zipPath))
+        {
+            using var resp = await http.GetAsync(usePatch ? patchUrl : zipUrl, HttpCompletionOption.ResponseHeadersRead);
+            resp.EnsureSuccessStatusCode();
+            await resp.Content.CopyToAsync(fs);
+        }
+'''
+new_dl = '''        var zipPath = Path.Combine(workDir, usePatch ? patchName : ZipAssetName);
+        var dlUrl = (usePatch ? patchUrl : zipUrl) ?? string.Empty;
+        if (!await DownloadFromMirrorsAsync(http, dlUrl, zipPath))
+        {
+            Logging.SaveLog("CustomUpdater: all download sources failed");
+            NoticeManager.Instance.Enqueue("update download failed, will retry later");
+            return false;
+        }
+'''
+if old_dl in src:
+    src = src.replace(old_dl, new_dl, 1)
+    report.append("multi-mirror-download")
+elif "DownloadFromMirrorsAsync" not in src:
+    print("tweak: download block not matched, abort")
+    sys.exit(1)
+
+# ---- 5) 插入多源下载实现 ----
+if "DownloadFromMirrorsAsync(HttpClient" not in src:
+    dl_impl = '''    /// <summary>custom: mirrors measured fastest from China; empty prefix = original url.</summary>
+    private static readonly string[] MirrorPrefixes =
+    {
+        "https://cdn.gh-proxy.com/",
+        "https://gh-proxy.cc/",
+        "",
+    };
+
+    private static async Task<bool> DownloadFromMirrorsAsync(HttpClient http, string url, string dest)
+    {
+        foreach (var prefix in MirrorPrefixes)
+        {
+            HttpClient client = http;
+            var target = url;
+            if (!string.IsNullOrEmpty(prefix))
+            {
+                target = prefix + url;
+                client = new HttpClient { Timeout = TimeSpan.FromSeconds(300) };
+            }
+            try
+            {
+                using (var resp = await client.GetAsync(target, HttpCompletionOption.ResponseHeadersRead))
+                {
+                    resp.EnsureSuccessStatusCode();
+                    await using var fs = File.Create(dest);
+                    await resp.Content.CopyToAsync(fs);
+                    await fs.FlushAsync();
+                }
+                var len = new FileInfo(dest).Length;
+                if (len < 1024)
+                {
+                    Logging.SaveLog("CustomUpdater: source too small " + prefix + " bytes=" + len);
+                    continue;
+                }
+                await using (var check = File.OpenRead(dest))
+                {
+                    var magic = new byte[4];
+                    var got = await check.ReadAsync(magic, 0, 4);
+                    if (got < 4 || magic[0] != 0x50 || magic[1] != 0x4B)
+                    {
+                        Logging.SaveLog("CustomUpdater: source not a zip " + prefix);
+                        continue;
+                    }
+                }
+                Logging.SaveLog("CustomUpdater: downloaded from " + (string.IsNullOrEmpty(prefix) ? "github" : prefix) + " bytes=" + len);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Logging.SaveLog("CustomUpdater: source failed " + prefix + " " + ex.Message);
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(prefix))
+                {
+                    client.Dispose();
+                }
+            }
+        }
+        return false;
+    }
+
+'''
+    anchor2 = "    public static async Task<bool> CheckAndUpdateAsync()"
+    src = src.replace(anchor2, dl_impl + anchor2, 1)
+    report.append("mirror-impl")
 
 if src != orig:
     open(PATH, "w", encoding="utf-8", newline="\n").write(src)
-    print("tweak: 已注入代理支持，端口 %s" % PORT)
+    print("tweak: applied ->", ",".join(report))
 else:
-    print("tweak: 无改动（可能已注入过）")
+    print("tweak: no change (already patched)")
