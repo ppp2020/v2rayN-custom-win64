@@ -102,6 +102,9 @@ jobs:
       - name: 补丁后源码增强（更新走本机代理）
         if: steps.skip.outputs.exists == 'false'
         shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
         run: |
           set -euo pipefail
           cd upstream
