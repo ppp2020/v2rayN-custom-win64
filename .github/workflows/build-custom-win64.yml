@@ -99,6 +99,14 @@ jobs:
             exit 1
           fi
 
+      - name: 补丁后源码增强（更新走本机代理）
+        if: steps.skip.outputs.exists == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          python ../self/tweak_source.py
+
       - name: 安装 .NET 10
         if: steps.skip.outputs.exists == 'false'
         uses: actions/setup-dotnet@v4
