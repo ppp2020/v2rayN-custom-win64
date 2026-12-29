@@ -34,7 +34,7 @@ index 3a4c470..8aa9441 100644
 +            var buf = string.Empty;
 +            foreach (var ch in info)
 +            {
-+                if (char.IsDigit(ch) || ch == '.')
++                if (char.IsDigit(ch) || ch == '.' || ch == '-')
 +                {
 +                    buf += ch;
 +                }
@@ -188,7 +188,7 @@ index 0000000..5433c27
 +        }
 +
 +        var tag = root.TryGetProperty("tag_name", out var tagEl) ? tagEl.GetString() ?? "" : "";
-+        var match = Regex.Match(tag, @"\d+\.\d+\.\d+(?:\.\d+)?");
++        var match = Regex.Match(tag, @"\d+\.\d+\.\d+(?:\.\d+(?:-\d+)*)?");
 +        if (!match.Success)
 +        {
 +            return false;
@@ -336,7 +336,7 @@ index 0000000..5433c27
 +        {
 +            var asm = Assembly.GetExecutingAssembly();
 +            var info = asm?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-+            var match = Regex.Match(info ?? string.Empty, @"\d+\.\d+\.\d+(?:\.\d+)?");
++            var match = Regex.Match(info ?? string.Empty, @"\d+\.\d+\.\d+(?:\.\d+(?:-\d+)*)?");
 +            if (match.Success)
 +            {
 +                return match.Value;
@@ -355,8 +355,8 @@ index 0000000..5433c27
 +    /// <summary>定制：按段落比较版本号，缺位补 0。</summary>
 +    private static int CompareVersion(string? left, string? right)
 +    {
-+        var pa = (left ?? "").Split('.');
-+        var pb = (right ?? "").Split('.');
++        var pa = Regex.Split(left ?? "", @"[.\-]");
++        var pb = Regex.Split(right ?? "", @"[.\-]");
 +        var len = Math.Max(pa.Length, pb.Length);
 +        for (var i = 0; i < len; i++)
 +        {
