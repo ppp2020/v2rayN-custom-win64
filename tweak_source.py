@@ -79,6 +79,13 @@ if "private static HttpClient CreateHttp" not in src:
         print("tweak: anchor CheckAndUpdateAsync not found, abort")
         sys.exit(1)
 
+# ---- 3b) 修 robocopy 路径引号：StartupPath 带尾部反斜杠，拼进 "路径\" 会把引号转义 ----
+old_app = "var appDir = Utils.StartupPath();"
+new_app = "var appDir = Utils.StartupPath().TrimEnd('\\\\', '/');"
+if old_app in src:
+    src = src.replace(old_app, new_app, 1)
+    report.append("trim-appdir")
+
 # ---- 4) 下载逻辑改为多源 + 多线程 ----
 old_dl = '''        var zipPath = Path.Combine(workDir, usePatch ? patchName : ZipAssetName);
         await using (var fs = File.Create(zipPath))
