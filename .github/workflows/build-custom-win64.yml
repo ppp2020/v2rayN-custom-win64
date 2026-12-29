@@ -47,7 +47,7 @@ jobs:
           fi
           v=$(grep -oP '(?<=<Version>)[^<]+' props.xml | head -1)
           test -n "$v"
-          bn=$(date -u +%Y%m%d%H%M)
+          bn=$(date -u +%Y-%m-%d-%H%M)
           full="${v}.${bn}"
           { echo "ref=${ref}"; echo "version=${v}"; echo "full=${full}"; } >> "$GITHUB_OUTPUT"
           echo "上游 ${ref} 版本 ${v}，本次构建版本号 ${full}"
