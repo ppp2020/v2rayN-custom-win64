@@ -249,6 +249,216 @@ if "DownloadFromMirrorsAsync(HttpClient" not in src:
     src = src.replace(anchor2, dl_impl + anchor2, 1)
     report.append("mirror-impl")
 
+# ---- 6) 内置 sing-box 内核自动升级 ----
+if "CoreUpdateLoopAsync" not in src:
+    core_impl = r'''    // ===== custom: built-in sing-box core auto upgrade =====
+    private const string SingBoxRepo = "SagerNet/sing-box";
+    private static int _coreBusy;
+
+    private static async Task CoreUpdateLoopAsync()
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(90));
+            while (true)
+            {
+                var wait = TimeSpan.FromHours(2);
+                try
+                {
+                    if (await TryUpdateSingBoxAsync())
+                    {
+                        return;
+                    }
+                }
+                catch (HttpRequestException hex) when (hex.StatusCode == HttpStatusCode.Forbidden
+                                                        || hex.StatusCode == HttpStatusCode.TooManyRequests)
+                {
+                    wait = TimeSpan.FromMinutes(62);
+                    Logging.SaveLog("CustomUpdater: sing-box check rate limited by GitHub, retry later");
+                }
+                catch (Exception ex)
+                {
+                    Logging.SaveLog(_tag, ex);
+                }
+                await Task.Delay(wait);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog(_tag, ex);
+        }
+    }
+
+    private static async Task<string> GetLocalSingBoxVersionAsync()
+    {
+        try
+        {
+            var exe = Path.Combine(Utils.GetBinPath("", "sing_box").TrimEnd('\\', '/'), "sing-box.exe");
+            if (!File.Exists(exe))
+            {
+                return string.Empty;
+            }
+            var psi = new ProcessStartInfo(exe, "version")
+            {
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using var proc = Process.Start(psi);
+            if (proc == null)
+            {
+                return string.Empty;
+            }
+            var output = await proc.StandardOutput.ReadToEndAsync();
+            if (!proc.WaitForExit(5000))
+            {
+                try { proc.Kill(); } catch { }
+            }
+            var m = Regex.Match(output ?? string.Empty, @"sing-box version\s+v?(\d+\.\d+\.\d+)");
+            return m.Success ? m.Groups[1].Value : string.Empty;
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog(_tag, ex);
+            return string.Empty;
+        }
+    }
+
+    private static async Task<bool> TryUpdateSingBoxAsync()
+    {
+        if (Interlocked.Exchange(ref _coreBusy, 1) == 1)
+        {
+            return false;
+        }
+        try
+        {
+            var cur = await GetLocalSingBoxVersionAsync();
+            if (cur.IsNullOrEmpty())
+            {
+                return false;
+            }
+
+            using var http = CreateHttp();
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("v2rayN-custom-updater/1.0");
+            var json = await http.GetStringAsync($"https://api.github.com/repos/{SingBoxRepo}/releases/latest");
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+            var tag = root.TryGetProperty("tag_name", out var tagEl) ? tagEl.GetString() ?? "" : "";
+            var vm = Regex.Match(tag, @"\d+\.\d+\.\d+");
+            if (!vm.Success)
+            {
+                return false;
+            }
+            var remote = vm.Value;
+            if (CompareVersion(remote, cur) <= 0)
+            {
+                return false;
+            }
+
+            string? url = null;
+            if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var asset in assets.EnumerateArray())
+                {
+                    var name = asset.TryGetProperty("name", out var nameEl) ? nameEl.GetString() ?? "" : "";
+                    if (name.EndsWith("-windows-amd64.zip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        url = asset.TryGetProperty("browser_download_url", out var urlEl) ? urlEl.GetString() : null;
+                        break;
+                    }
+                }
+            }
+            if (url.IsNullOrEmpty())
+            {
+                return false;
+            }
+
+            Logging.SaveLog($"CustomUpdater: found sing-box {remote} (current {cur}), auto upgrading");
+            NoticeManager.Instance.Enqueue($"发现 sing-box 核心新版本 v{remote}，正在后台下载…");
+
+            var workDir = Path.Combine(Path.GetTempPath(), "v2rayN-custom-core-update");
+            try
+            {
+                if (Directory.Exists(workDir))
+                {
+                    Directory.Delete(workDir, true);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logging.SaveLog(_tag, ex);
+            }
+            Directory.CreateDirectory(workDir);
+
+            var zipPath = Path.Combine(workDir, "sing-box.zip");
+            if (!await DownloadFromMirrorsAsync(http, url!, zipPath))
+            {
+                Logging.SaveLog("CustomUpdater: sing-box download failed, retry later");
+                return false;
+            }
+
+            var stage = Path.Combine(workDir, "stage");
+            Directory.CreateDirectory(stage);
+            using (var zip = ZipFile.OpenRead(zipPath))
+            {
+                foreach (var entry in zip.Entries)
+                {
+                    if (entry.Length == 0 || entry.Name.Contains("geo"))
+                    {
+                        continue;
+                    }
+                    entry.ExtractToFile(Path.Combine(stage, entry.Name), true);
+                }
+            }
+            try { File.Delete(zipPath); } catch { }
+            if (!File.Exists(Path.Combine(stage, "sing-box.exe")))
+            {
+                Logging.SaveLog("CustomUpdater: sing-box package content invalid, cancelled");
+                return false;
+            }
+
+            var coreDir = Utils.GetBinPath("", "sing_box").TrimEnd('\\', '/');
+            var exePath = Utils.GetExePath();
+            var cmdPath = Path.Combine(workDir, "apply-core-update.cmd");
+            var script = $"""
+                @echo off
+                timeout /t 3 /nobreak >nul
+                robocopy "{stage}" "{coreDir}" /E /R:5 /W:2 /NFL /NDL /NJH /NJS >nul
+                rmdir /s /q "{stage}"
+                start "" "{exePath}"
+                del /f /q "%~f0"
+                """;
+            await File.WriteAllTextAsync(cmdPath, script, Encoding.Default);
+
+            NoticeManager.Instance.Enqueue($"sing-box 核心 v{remote} 已下载，正在重启完成升级…");
+            Process.Start(new ProcessStartInfo("cmd.exe", "/c \"" + cmdPath + "\"")
+            {
+                UseShellExecute = true,
+                CreateNoWindow = true,
+            });
+            await Task.Delay(1500);
+            await AppManager.Instance.AppExitAsync(true);
+            return true;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _coreBusy, 0);
+        }
+    }
+
+'''
+    anchor3 = "    public static async Task<bool> CheckAndUpdateAsync()"
+    if anchor3 not in src:
+        print("tweak: anchor3 CheckAndUpdateAsync not found, abort")
+        sys.exit(1)
+    src = src.replace(anchor3, core_impl + anchor3, 1)
+    src = src.replace("        _ = Task.Run(RunLoopAsync);", "        _ = Task.Run(RunLoopAsync);\n        _ = Task.Run(CoreUpdateLoopAsync);", 1)
+    report.append("core-auto-update")
+
 if src != orig:
     open(PATH, "w", encoding="utf-8", newline="\n").write(src)
     print("tweak: applied ->", ",".join(report))
