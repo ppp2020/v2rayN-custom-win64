@@ -195,6 +195,14 @@ jobs:
           if (-not $ok) { throw "官方内核包多次下载失败" }
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Expand-Archive -Path cores.zip -DestinationPath $dir -Force
+          # 官方包内部多套了一层 v2rayN-windows-64，把内容提到外层，
+          # 否则程序用不到这份内核，还会在 bin 下再下一份，白占一倍体积
+          $inner = Join-Path $dir "v2rayN-windows-64"
+          if (Test-Path $inner) {
+            Get-ChildItem -Path $inner -Force | Copy-Item -Destination $dir -Recurse -Force
+            Remove-Item -Path $inner -Recurse -Force
+            Write-Host "已把官方内核提升到外层并删除冗余层"
+          }
           Copy-Item -Path out\* -Destination $dir -Recurse -Force
           Get-ChildItem -Path $dir -Recurse -Include *.pdb | Remove-Item -Force
           @"
