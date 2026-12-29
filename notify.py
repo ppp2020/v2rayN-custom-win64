@@ -23,7 +23,7 @@ except Exception:  # noqa: BLE001
 ver = os.environ.get("VERSION", "?")
 status = os.environ.get("STATUS", "failure")
 run_url = os.environ.get("RUN_URL", "")
-conflict = os.environ.get("CONFLICT", "") in ("1", "true", "True")
+conflict = (os.environ.get("CONFLICT") or os.environ.get("PATCH_CONFLICT") or "").strip() in ("1", "true", "True")
 
 # 上游改动撞车时，把 git apply 的冲突行带进邮件，省得再去翻日志
 conflict_lines = []
