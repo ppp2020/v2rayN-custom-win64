@@ -3,11 +3,10 @@ import sys
 
 """
 编译前增强 CustomUpdater.cs（幂等，纯英文输出，避免 Windows runner 编码问题）：
-1) 走本机 v2rayN HTTP 代理端口（默认 10101，可用 V2RAYN_UPD_PROXY 指定）探测，
+1) 优先走本机 v2rayN HTTP 代理端口（默认 10101，环境变量 V2RAYN_UPD_PROXY 指定），
    探测不到就直连；下载超时放宽到 600 秒；
-2) 下载换用实测最快的加速镜像（cdn.gh-proxy.com / gh-proxy.cc），
-   镜像直连、不走代理，失败自动回退直连；
-3) 校验下载内容的 ZIP 魔数，防止镜像返回错误页被当成安装包。
+2) 下载顺序：实测快的镜像（单流）→ 本机代理（8 线程分段并发）→ 直连（8 线程）；
+3) 校验 ZIP 魔数，防止镜像返回错误页被当成安装包。
 """
 
 PATH = "v2rayN/ServiceLib/Services/CustomUpdater.cs"
@@ -80,7 +79,7 @@ if "private static HttpClient CreateHttp" not in src:
         print("tweak: anchor CheckAndUpdateAsync not found, abort")
         sys.exit(1)
 
-# ---- 4) 下载逻辑改为多源镜像 ----
+# ---- 4) 下载逻辑改为多源 + 多线程 ----
 old_dl = '''        var zipPath = Path.Combine(workDir, usePatch ? patchName : ZipAssetName);
         await using (var fs = File.Create(zipPath))
         {
@@ -100,83 +99,141 @@ new_dl = '''        var zipPath = Path.Combine(workDir, usePatch ? patchName : Z
 '''
 if old_dl in src:
     src = src.replace(old_dl, new_dl, 1)
-    report.append("multi-mirror-download")
+    report.append("multi-source-download")
 elif "DownloadFromMirrorsAsync" not in src:
     print("tweak: download block not matched, abort")
     sys.exit(1)
 
-# ---- 5) 插入多源下载实现 ----
+# ---- 5) 插入多源 + 多线程下载实现 ----
 if "DownloadFromMirrorsAsync(HttpClient" not in src:
-    dl_impl = '''    /// <summary>custom: download sources, tried in order. "proxy:" = via local v2rayN proxy, "" = direct github.</summary>
-    private static readonly string[] DownloadSources =
+    dl_impl = '''    /// <summary>custom: fast mirrors measured from China, single stream (mirrors limit parallel ranges).</summary>
+    private static readonly string[] MirrorPrefixes =
     {
         "https://cdn.gh-proxy.com/",
         "https://gh-proxy.cc/",
-        "proxy:",
-        "",
     };
 
     private static async Task<bool> DownloadFromMirrorsAsync(HttpClient http, string url, string dest)
     {
-        foreach (var prefix in DownloadSources)
+        foreach (var prefix in MirrorPrefixes)
         {
-            HttpClient client;
-            var target = url;
-            var disposable = false;
-            if (prefix == "proxy:")
-            {
-                client = http;
-            }
-            else
-            {
-                client = new HttpClient { Timeout = TimeSpan.FromSeconds(240) };
-                disposable = true;
-                if (prefix.Length > 0)
-                {
-                    target = prefix + url;
-                }
-            }
             try
             {
-                using (var resp = await client.GetAsync(target, HttpCompletionOption.ResponseHeadersRead))
+                using var mc = new HttpClient { Timeout = TimeSpan.FromSeconds(300) };
+                if (await DownloadOneAsync(mc, prefix + url, dest, 1))
                 {
-                    resp.EnsureSuccessStatusCode();
-                    await using var fs = File.Create(dest);
-                    await resp.Content.CopyToAsync(fs);
-                    await fs.FlushAsync();
+                    Logging.SaveLog("CustomUpdater: downloaded via mirror " + prefix);
+                    return true;
                 }
-                var len = new FileInfo(dest).Length;
-                if (len < 1024)
-                {
-                    Logging.SaveLog("CustomUpdater: source too small " + prefix + " bytes=" + len);
-                    continue;
-                }
-                await using (var check = File.OpenRead(dest))
-                {
-                    var magic = new byte[4];
-                    var got = await check.ReadAsync(magic, 0, 4);
-                    if (got < 4 || magic[0] != 0x50 || magic[1] != 0x4B)
-                    {
-                        Logging.SaveLog("CustomUpdater: source not a zip " + prefix);
-                        continue;
-                    }
-                }
-                Logging.SaveLog("CustomUpdater: downloaded via " + (string.IsNullOrEmpty(prefix) ? "github-direct" : prefix) + " bytes=" + len);
-                return true;
             }
             catch (Exception ex)
             {
-                Logging.SaveLog("CustomUpdater: source failed " + prefix + " " + ex.Message);
-            }
-            finally
-            {
-                if (disposable)
-                {
-                    client.Dispose();
-                }
+                Logging.SaveLog("CustomUpdater: mirror failed " + prefix + " " + ex.Message);
             }
         }
+        try
+        {
+            if (await DownloadOneAsync(http, url, dest, 8))
+            {
+                Logging.SaveLog("CustomUpdater: downloaded via local proxy");
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog("CustomUpdater: proxy download failed " + ex.Message);
+        }
+        try
+        {
+            using var direct = new HttpClient { Timeout = TimeSpan.FromSeconds(300) };
+            if (await DownloadOneAsync(direct, url, dest, 8))
+            {
+                Logging.SaveLog("CustomUpdater: downloaded via direct");
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog("CustomUpdater: direct download failed " + ex.Message);
+        }
         return false;
+    }
+
+    /// <summary>custom: single stream when threads less than 2, otherwise HTTP Range parallel chunks.</summary>
+    private static async Task<bool> DownloadOneAsync(HttpClient client, string url, string dest, int threads)
+    {
+        long total = -1;
+        try
+        {
+            using var probe = new HttpRequestMessage(HttpMethod.Get, url);
+            probe.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 0);
+            using var pr = await client.SendAsync(probe, HttpCompletionOption.ResponseHeadersRead);
+            if (pr.IsSuccessStatusCode && pr.Content.Headers.ContentRange != null && pr.Content.Headers.ContentRange.Length.HasValue)
+            {
+                total = pr.Content.Headers.ContentRange.Length.Value;
+            }
+        }
+        catch
+        {
+        }
+        if (total < 1024 * 1024 || threads <= 1)
+        {
+            using var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+            resp.EnsureSuccessStatusCode();
+            await using var fs = File.Create(dest);
+            await resp.Content.CopyToAsync(fs);
+        }
+        else
+        {
+            var part = (total + threads - 1) / threads;
+            await using var fs = File.Create(dest);
+            fs.SetLength(total);
+            var tasks = new Task[threads];
+            for (var i = 0; i < threads; i++)
+            {
+                var from = i * part;
+                var to = Math.Min(from + part - 1, total - 1);
+                tasks[i] = Task.Run(async () =>
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                    req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(from, to);
+                    using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+                    resp.EnsureSuccessStatusCode();
+                    await using var s = await resp.Content.ReadAsStreamAsync();
+                    var buf = new byte[262144];
+                    var pos = from;
+                    int n;
+                    while ((n = await s.ReadAsync(buf, 0, buf.Length)) > 0)
+                    {
+                        lock (fs)
+                        {
+                            fs.Position = pos;
+                            fs.Write(buf, 0, n);
+                            fs.Flush();
+                        }
+                        pos += n;
+                    }
+                });
+            }
+            await Task.WhenAll(tasks);
+        }
+        var len = new FileInfo(dest).Length;
+        if (len < 1024)
+        {
+            Logging.SaveLog("CustomUpdater: file too small " + len);
+            return false;
+        }
+        await using (var check = File.OpenRead(dest))
+        {
+            var magic = new byte[4];
+            var got = await check.ReadAsync(magic, 0, 4);
+            if (got < 4 || magic[0] != 0x50 || magic[1] != 0x4B)
+            {
+                Logging.SaveLog("CustomUpdater: not a zip");
+                return false;
+            }
+        }
+        return true;
     }
 
 '''
