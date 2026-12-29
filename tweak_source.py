@@ -107,24 +107,34 @@ elif "DownloadFromMirrorsAsync" not in src:
 
 # ---- 5) 插入多源下载实现 ----
 if "DownloadFromMirrorsAsync(HttpClient" not in src:
-    dl_impl = '''    /// <summary>custom: mirrors measured fastest from China; empty prefix = original url.</summary>
-    private static readonly string[] MirrorPrefixes =
+    dl_impl = '''    /// <summary>custom: download sources, tried in order. "proxy:" = via local v2rayN proxy, "" = direct github.</summary>
+    private static readonly string[] DownloadSources =
     {
         "https://cdn.gh-proxy.com/",
         "https://gh-proxy.cc/",
+        "proxy:",
         "",
     };
 
     private static async Task<bool> DownloadFromMirrorsAsync(HttpClient http, string url, string dest)
     {
-        foreach (var prefix in MirrorPrefixes)
+        foreach (var prefix in DownloadSources)
         {
-            HttpClient client = http;
+            HttpClient client;
             var target = url;
-            if (!string.IsNullOrEmpty(prefix))
+            var disposable = false;
+            if (prefix == "proxy:")
             {
-                target = prefix + url;
-                client = new HttpClient { Timeout = TimeSpan.FromSeconds(300) };
+                client = http;
+            }
+            else
+            {
+                client = new HttpClient { Timeout = TimeSpan.FromSeconds(240) };
+                disposable = true;
+                if (prefix.Length > 0)
+                {
+                    target = prefix + url;
+                }
             }
             try
             {
@@ -151,7 +161,7 @@ if "DownloadFromMirrorsAsync(HttpClient" not in src:
                         continue;
                     }
                 }
-                Logging.SaveLog("CustomUpdater: downloaded from " + (string.IsNullOrEmpty(prefix) ? "github" : prefix) + " bytes=" + len);
+                Logging.SaveLog("CustomUpdater: downloaded via " + (string.IsNullOrEmpty(prefix) ? "github-direct" : prefix) + " bytes=" + len);
                 return true;
             }
             catch (Exception ex)
@@ -160,7 +170,7 @@ if "DownloadFromMirrorsAsync(HttpClient" not in src:
             }
             finally
             {
-                if (!string.IsNullOrEmpty(prefix))
+                if (disposable)
                 {
                     client.Dispose();
                 }
