@@ -118,6 +118,35 @@ jobs:
             -p:InformationalVersion=${{ steps.ver.outputs.full }} \
             -o "$GITHUB_WORKSPACE/out"
 
+      - name: 精简语言资源（只保留中文）
+        if: steps.skip.outputs.exists == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/out"
+          keep="zh-Hans zh-Hant zh-CN en en-US"
+          removed=""
+          for d in "$out"/*/; do
+            [ -d "$d" ] || continue
+            name=$(basename "$d")
+            if [[ "$name" =~ ^[a-z]{2,3}(-[A-Za-z]{2,4})?$ ]]; then
+              skip=0
+              for k in $keep; do [ "$name" = "$k" ] && skip=1; done
+              if [ "$skip" -eq 0 ]; then
+                removed="$removed $name"
+                rm -rf "$d"
+              fi
+            fi
+          done
+          echo "已删除语言目录:$removed"
+          {
+            echo "### 语言资源精简"
+            echo '```'
+            echo "保留: $keep"
+            echo "删除:$removed"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: 找上一版的文件清单（用于增量补丁）
         id: prev
         if: steps.skip.outputs.exists == 'false'
