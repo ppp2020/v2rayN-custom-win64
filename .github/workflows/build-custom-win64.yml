@@ -86,7 +86,18 @@ jobs:
         run: |
           set -euo pipefail
           cd upstream
-          git apply --verbose ../self/auto-realping.patch
+          set +e
+          git apply --verbose ../self/auto-realping.patch 2>&1 | tee "$GITHUB_WORKSPACE/apply.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "PATCH_CONFLICT=1" >> "$GITHUB_ENV"
+            echo "### 定制补丁打不上（上游改动冲突），本次不出包" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            grep -E "error:|does not apply|patch failed" "$GITHUB_WORKSPACE/apply.log" | head -20 >> "$GITHUB_STEP_SUMMARY" || true
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: 安装 .NET 10
         if: steps.skip.outputs.exists == 'false'
@@ -195,15 +206,17 @@ jobs:
           改动：① 后台每 10 秒逐个串行测试全部节点的真连接延迟，工具栏秒表按钮可开关；② 只显示测通的节点，失败隐藏但继续重测；③ 右键排除/恢复测试连接；④ 右键显示全部连接；⑤ 状态栏精简为 6 列；⑥ 自动更新优先用增量补丁 patch-from-<旧版本>.zip，找不到才下整包。
           基于 GitHub Actions 自动构建（windows-latest / .NET 10 / self-contained win-x64）。"
 
-      - name: 结果写入跑批摘要（不发邮件）
-        if: always()
+      - name: 失败时才发邮件提醒
+        if: failure()
         shell: bash
         env:
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
           VERSION: ${{ steps.ver.outputs.full }}
-          STATUS: ${{ job.status }}
-          SKIPPED: ${{ steps.skip.outputs.exists }}
+          STATUS: failure
+          CONFLICT: ${{ env.PATCH_CONFLICT }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          DL_URL: https://github.com/${{ github.repository }}/releases/tag/${{ steps.ver.outputs.full }}
           PYTHONIOENCODING: utf-8
           PYTHONUTF8: "1"
         run: python self/notify.py
