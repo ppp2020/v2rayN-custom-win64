@@ -203,6 +203,14 @@ jobs:
             Remove-Item -Path $inner -Recurse -Force
             Write-Host "已把官方内核提升到外层并删除冗余层"
           }
+          # 只保留 sing-box 内核，去掉 mihomo/xray 及其专属规则库（省 120MB+）
+          foreach ($p in @("$dir\bin\mihomo", "$dir\bin\xray")) {
+            if (Test-Path $p) { Remove-Item -Path $p -Recurse -Force; Write-Host "删除 $p" }
+          }
+          foreach ($f in @("geoip.dat", "geosite.dat", "Country.mmdb", "geoip.metadb")) {
+            $fp = Join-Path "$dir\bin" $f
+            if (Test-Path $fp) { Remove-Item -Path $fp -Force; Write-Host "删除 bin\$f" }
+          }
           Copy-Item -Path out\* -Destination $dir -Recurse -Force
           Get-ChildItem -Path $dir -Recurse -Include *.pdb | Remove-Item -Force
           @"
