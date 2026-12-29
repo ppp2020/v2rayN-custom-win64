@@ -37,7 +37,6 @@ proxy_url = os.environ.get("PROXY_URL", "").strip()
 token = os.environ.get("GITHUB_TOKEN", "").strip()
 repo = os.environ.get("GITHUB_REPO", "").strip()
 run_url = os.environ.get("RUN_URL", "").strip()
-proxy_shown = "?".join(proxy_url.split("?")[:1])  # 不含密码，仅占位
 
 
 def masked():
@@ -50,6 +49,7 @@ def masked():
 
 
 def api(method, path, payload=None):
+    """path 以 / 开头；仓库级调用请自行带上 /repos/<repo> 前缀。"""
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(API + path, data=data, method=method)
     req.add_header("User-Agent", "proxy-watch")
@@ -135,7 +135,7 @@ def main():
         if i < RETRIES - 1:
             time.sleep(RETRY_GAP)
 
-    st, issues = api("GET", "/issues?state=open&per_page=50")
+    st, issues = api("GET", "/repos/%s/issues?state=open&per_page=50" % repo)
     if st != 200 or not isinstance(issues, list):
         print("查 issue 失败：%s %s" % (st, issues))
         return 1
@@ -152,10 +152,10 @@ def main():
         ])
         if existing:
             print("已有 open issue #%s，故障持续中，不重复发信" % existing[0]["number"])
-            api("POST", "/issues/%d/comments" % existing[0]["number"],
+            api("POST", "/repos/%s/issues/%d/comments" % (repo, existing[0]["number"]),
                 {"body": "再次检测失败：%s\n%s" % (detail, run_url)})
         else:
-            st, issue = api("POST", "/issues", {
+            st, issue = api("POST", "/repos/%s/issues" % repo, {
                 "title": "%s %s 连不上（%s）" % (TAG, masked(), time.strftime("%Y-%m-%d %H:%M")),
                 "body": text,
             })
@@ -166,8 +166,8 @@ def main():
     # 可用
     if existing:
         n = existing[0]["number"]
-        api("POST", "/issues/%d/comments" % n, {"body": "巡检已恢复可用：%s\n%s" % (detail, run_url)})
-        api("PATCH", "/issues/%d" % n, {"state": "closed"})
+        api("POST", "/repos/%s/issues/%d/comments" % (repo, n), {"body": "巡检已恢复可用：%s\n%s" % (detail, run_url)})
+        api("PATCH", "/repos/%s/issues/%d" % (repo, n), {"state": "closed"})
         print("已关闭 issue #%d" % n)
         send_mail("【代理恢复】%s 已可用" % masked(), "\n".join([
             "代理 %s 已恢复（%s）。" % (masked(), detail),
