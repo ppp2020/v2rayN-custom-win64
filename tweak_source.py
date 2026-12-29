@@ -115,6 +115,7 @@ if "DownloadFromMirrorsAsync(HttpClient" not in src:
 
     private static async Task<bool> DownloadFromMirrorsAsync(HttpClient http, string url, string dest)
     {
+        var t0 = DateTime.UtcNow;
         foreach (var prefix in MirrorPrefixes)
         {
             try
@@ -122,7 +123,7 @@ if "DownloadFromMirrorsAsync(HttpClient" not in src:
                 using var mc = new HttpClient { Timeout = TimeSpan.FromSeconds(300) };
                 if (await DownloadOneAsync(mc, prefix + url, dest, 1))
                 {
-                    Logging.SaveLog("CustomUpdater: downloaded via mirror " + prefix);
+                    Logging.SaveLog("CustomUpdater: downloaded via mirror " + prefix + " in " + (DateTime.UtcNow - t0).TotalSeconds.ToString("0.0") + "s");
                     return true;
                 }
             }
@@ -135,7 +136,7 @@ if "DownloadFromMirrorsAsync(HttpClient" not in src:
         {
             if (await DownloadOneAsync(http, url, dest, 8))
             {
-                Logging.SaveLog("CustomUpdater: downloaded via local proxy");
+                Logging.SaveLog("CustomUpdater: downloaded via local proxy in " + (DateTime.UtcNow - t0).TotalSeconds.ToString("0.0") + "s");
                 return true;
             }
         }
@@ -148,7 +149,7 @@ if "DownloadFromMirrorsAsync(HttpClient" not in src:
             using var direct = new HttpClient { Timeout = TimeSpan.FromSeconds(300) };
             if (await DownloadOneAsync(direct, url, dest, 8))
             {
-                Logging.SaveLog("CustomUpdater: downloaded via direct");
+                Logging.SaveLog("CustomUpdater: downloaded via direct in " + (DateTime.UtcNow - t0).TotalSeconds.ToString("0.0") + "s");
                 return true;
             }
         }
