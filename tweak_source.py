@@ -459,8 +459,130 @@ if "CoreUpdateLoopAsync" not in src:
     src = src.replace("        _ = Task.Run(RunLoopAsync);", "        _ = Task.Run(RunLoopAsync);\n        _ = Task.Run(CoreUpdateLoopAsync);", 1)
     report.append("core-auto-update")
 
+# ---- 7) ProfileExManager: 连续失败计数，宽限期内不写入负延迟（节点保持显示） ----
+PEM = "v2rayN/ServiceLib/Manager/ProfileExManager.cs"
+if os.path.exists(PEM):
+    pem = open(PEM, encoding="utf-8").read()
+    if "GetFailStreak" not in pem:
+        old_method = '''    public void SetTestDelay(string indexId, int delay)
+    {
+        var profileEx = GetProfileExItem(indexId);
+
+        profileEx.Delay = delay;
+        IndexIdEnqueue(indexId);
+    }
+'''
+        new_method = '''    // custom: consecutive-failure counters; a node that passed before stays visible until it fails 3 times in a row
+    private readonly object _streakLock = new();
+    private readonly Dictionary<string, int> _failStreak = new();
+
+    /// <summary>custom: number of consecutive failed tests (0 = last test passed).</summary>
+    public int GetFailStreak(string indexId)
+    {
+        lock (_streakLock)
+        {
+            return _failStreak.TryGetValue(indexId ?? string.Empty, out var v) ? v : 0;
+        }
+    }
+
+    public void SetTestDelay(string indexId, int delay)
+    {
+        var profileEx = GetProfileExItem(indexId);
+        if (delay < 0)
+        {
+            int prevStreak;
+            lock (_streakLock)
+            {
+                prevStreak = _failStreak.TryGetValue(indexId, out var s) ? s : 0;
+                _failStreak[indexId] = prevStreak + 1;
+            }
+            // custom: grace period - keep the previous positive delay so the node stays visible,
+            // the background loop keeps testing it; only the 3rd consecutive failure writes -1.
+            if (Handler.Data.ConfigTextHandler.Config.SpeedTestItem.HideFailedNodes
+                && profileEx.Delay > 0 && prevStreak + 1 < 3)
+            {
+                return;
+            }
+        }
+        else
+        {
+            lock (_streakLock)
+            {
+                _failStreak.Remove(indexId);
+            }
+        }
+
+        profileEx.Delay = delay;
+        IndexIdEnqueue(indexId);
+    }
+'''
+        if old_method in pem:
+            pem = pem.replace(old_method, new_method, 1)
+            open(PEM, "w", encoding="utf-8", newline="\n").write(pem)
+            report.append("pem-fail-streak")
+        else:
+            print("tweak: ProfileExManager SetTestDelay anchor not found, abort")
+            sys.exit(1)
+
+# ---- 8) ProfilesViewModel: 测速结果处理兼容宽限期 ----
+PVM = "v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs"
+if os.path.exists(PVM):
+    pvm = open(PVM, encoding="utf-8").read()
+    if "inGrace" not in pvm:
+        old_result = '''            var oldDelay = item.Delay;
+            item.Delay = result.Delay.ToInt();
+            item.DelayVal = result.Delay ?? string.Empty;
+
+            // 定制：由可用变成不可用，需要刷新列表把它隐藏掉
+            if (_config.SpeedTestItem.HideFailedNodes && oldDelay >= 0 && item.Delay < 0)
+            {
+                _needRefreshServers = true;
+            }
+            // 定制：正在使用的节点测速失败，自动切到下一个可用节点
+            TryAutoFailover(result, item.Delay);
+'''
+        new_result = '''            var oldDelay = item.Delay;
+            var newDelay = result.Delay.ToInt();
+
+            // 定制：上次测试成功（延迟>0）的节点失败时进入宽限期：保留旧延迟继续显示，后台下一轮继续测试，连续 3 次失败才隐藏
+            var inGrace = _config.SpeedTestItem.HideFailedNodes
+                          && oldDelay > 0
+                          && newDelay < 0
+                          && ProfileExManager.Instance.GetFailStreak(result.IndexId) < 3;
+
+            if (inGrace)
+            {
+                item.Delay = oldDelay;
+                item.DelayVal = oldDelay.ToString();
+            }
+            else
+            {
+                item.Delay = newDelay;
+                item.DelayVal = result.Delay ?? string.Empty;
+
+                // 定制：由可用变成不可用，需要刷新列表把它隐藏掉
+                if (_config.SpeedTestItem.HideFailedNodes && oldDelay >= 0 && item.Delay < 0)
+                {
+                    _needRefreshServers = true;
+                }
+            }
+
+            // 定制：正在使用的节点测速失败（按真实测试结果判断，宽限期不影响切换），自动切到下一个可用节点
+            TryAutoFailover(result, newDelay);
+'''
+        if old_result in pvm:
+            pvm = pvm.replace(old_result, new_result, 1)
+            open(PVM, "w", encoding="utf-8", newline="\n").write(pvm)
+            report.append("pvm-grace-hide")
+        else:
+            print("tweak: ProfilesViewModel result block anchor not found, abort")
+            sys.exit(1)
+
 if src != orig:
     open(PATH, "w", encoding="utf-8", newline="\n").write(src)
+    report.append("custom-updater")
+
+if report:
     print("tweak: applied ->", ",".join(report))
 else:
     print("tweak: no change (already patched)")
