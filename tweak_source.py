@@ -423,13 +423,29 @@ if "CoreUpdateLoopAsync" not in src:
 
             var coreDir = Utils.GetBinPath("", "sing_box").TrimEnd('\\', '/');
             var exePath = Utils.GetExePath();
+            var exeName = Path.GetFileName(exePath);
+            var appDirCore = Path.GetDirectoryName(exePath)?.TrimEnd('\\\\', '/') ?? string.Empty;
+            var restartLog = Path.Combine(appDirCore, "guiLogs", "update-restart.log");
             var cmdPath = Path.Combine(workDir, "apply-core-update.cmd");
             var script = $"""
                 @echo off
-                timeout /t 3 /nobreak >nul
-                robocopy "{stage}" "{coreDir}" /E /R:5 /W:2 /NFL /NDL /NJH /NJS >nul
+                cd /d "{appDirCore}"
+                ping -n 4 127.0.0.1 >nul
+                robocopy "{stage}" "{coreDir}" /E /R:5 /W:2 /NFL /NDL /NJH /NJS
+                echo [%date% %time%] core robocopy rc=%errorlevel% >> "{restartLog}"
                 rmdir /s /q "{stage}"
-                start "" "{exePath}"
+                tasklist /FI "IMAGENAME eq {exeName}" | find /I "{exeName}" >nul
+                if errorlevel 1 (
+                    echo [%date% %time%] core start attempt >> "{restartLog}"
+                    start "" /D "{appDirCore}" "{exePath}"
+                    ping -n 7 127.0.0.1 >nul
+                    tasklist /FI "IMAGENAME eq {exeName}" | find /I "{exeName}" >nul
+                    if errorlevel 1 (
+                        echo [%date% %time%] core start retry >> "{restartLog}"
+                        start "" /D "{appDirCore}" "{exePath}"
+                    )
+                )
+                echo [%date% %time%] core restart done >> "{restartLog}"
                 del /f /q "%~f0"
                 """;
             await File.WriteAllTextAsync(cmdPath, script, Encoding.Default);
@@ -577,6 +593,44 @@ if os.path.exists(PVM):
         else:
             print("tweak: ProfilesViewModel result block anchor not found, abort")
             sys.exit(1)
+
+# ---- 9) 应用更新重启脚本加固：cd /d + ping 等待 + 启动校验重试 + 日志 ----
+if "exeNameApp" not in src:
+    old_script = '''        var script = $"""
+            @echo off
+            timeout /t 3 /nobreak >nul
+            robocopy "{srcDir}" "{appDir}" /E /XF guiNConfig.json *.db *.db-shm *.db-wal /R:5 /W:2 /NFL /NDL /NJH /NJS >nul
+            start "" "{exePath}"
+            del /f /q "%~f0"
+            """;'''
+    new_script = '''        var exeNameApp = Path.GetFileName(exePath);
+        var restartLogApp = Path.Combine(appDir, "guiLogs", "update-restart.log");
+        var script = $"""
+            @echo off
+            cd /d "{appDir}"
+            ping -n 4 127.0.0.1 >nul
+            robocopy "{srcDir}" "{appDir}" /E /XF guiNConfig.json *.db *.db-shm *.db-wal /R:5 /W:2 /NFL /NDL /NJH /NJS
+            echo [%date% %time%] app robocopy rc=%errorlevel% >> "{restartLogApp}"
+            tasklist /FI "IMAGENAME eq {exeNameApp}" | find /I "{exeNameApp}" >nul
+            if errorlevel 1 (
+                echo [%date% %time%] app start attempt >> "{restartLogApp}"
+                start "" /D "{appDir}" "{exePath}"
+                ping -n 7 127.0.0.1 >nul
+                tasklist /FI "IMAGENAME eq {exeNameApp}" | find /I "{exeNameApp}" >nul
+                if errorlevel 1 (
+                    echo [%date% %time%] app start retry >> "{restartLogApp}"
+                    start "" /D "{appDir}" "{exePath}"
+                )
+            )
+            echo [%date% %time%] app restart done >> "{restartLogApp}"
+            del /f /q "%~f0"
+            """;'''
+    if old_script in src:
+        src = src.replace(old_script, new_script, 1)
+        report.append("app-restart-hardening")
+    else:
+        print("tweak: app restart script anchor not found, abort")
+        sys.exit(1)
 
 if src != orig:
     open(PATH, "w", encoding="utf-8", newline="\n").write(src)
