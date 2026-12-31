@@ -424,7 +424,7 @@ if "CoreUpdateLoopAsync" not in src:
             var coreDir = Utils.GetBinPath("", "sing_box").TrimEnd('\\', '/');
             var exePath = Utils.GetExePath();
             var exeName = Path.GetFileName(exePath);
-            var appDirCore = Path.GetDirectoryName(exePath)?.TrimEnd('\\\\', '/') ?? string.Empty;
+            var appDirCore = Path.GetDirectoryName(exePath)?.TrimEnd('\\', '/') ?? string.Empty;
             var restartLog = Path.Combine(appDirCore, "guiLogs", "update-restart.log");
             var cmdPath = Path.Combine(workDir, "apply-core-update.cmd");
             var script = $"""
