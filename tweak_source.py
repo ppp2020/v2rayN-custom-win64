@@ -735,6 +735,7 @@ public static class ExitForensics
 {
     private static readonly object _sync = new object();
     private static int _started;
+    private static Timer? _timer;
 
     private static string LogPath()
     {
@@ -780,7 +781,7 @@ public static class ExitForensics
             Log("Task.UnobservedTaskException: " + e.Exception.ToString());
         };
 
-        Timer _t = new Timer(_ =>
+        _timer = new Timer(_ =>
         {
             try
             {
@@ -792,14 +793,13 @@ public static class ExitForensics
             }
             catch { }
         }, null, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30));
-        GC.KeepAlive(_t);
+        Log("Timer scheduled ok");
     }
 }
 '''
 
 ef_path = "v2rayN/ServiceLib/Services/ExitForensics.cs"
-if not os.path.exists(ef_path):
-    open(ef_path, "w", encoding="utf-8", newline="\n").write(FORENSIC_CS)
+open(ef_path, "w", encoding="utf-8", newline="\n").write(FORENSIC_CS)
 
 app_path = "v2rayN/v2rayN.Windows/App.xaml.cs"
 if os.path.exists(app_path):
