@@ -720,3 +720,143 @@ if report:
     print("tweak: applied ->", ",".join(report))
 else:
     print("tweak: no change (already patched)")
+
+import re as _re
+
+FORENSIC_CS = r'''using System;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Threading;
+
+namespace ServiceLib;
+
+public static class ExitForensics
+{
+    private static readonly object _sync = new object();
+    private static int _started;
+
+    private static string LogPath()
+    {
+        return Path.Combine(AppContext.BaseDirectory, "guiLogs", "exit-forensics.log");
+    }
+
+    public static void Log(string msg)
+    {
+        try
+        {
+            lock (_sync)
+            {
+                string p = LogPath();
+                string? d = Path.GetDirectoryName(p);
+                if (!string.IsNullOrEmpty(d)) Directory.CreateDirectory(d);
+                string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff")
+                    + " [pid=" + Environment.ProcessId + "] " + msg + "\r\n";
+                File.AppendAllText(p, line, Encoding.UTF8);
+            }
+        }
+        catch { }
+    }
+
+    public static void Start()
+    {
+        lock (_sync)
+        {
+            if (_started != 0) return;
+            _started = 1;
+        }
+        Log("=== FORENSICS START cmd=" + Environment.CommandLine + " baseDir=" + AppContext.BaseDirectory + " ===");
+
+        AppDomain.CurrentDomain.ProcessExit += (s, e) =>
+        {
+            Log("PROCESS_EXIT fired, ExitCode=" + Environment.ExitCode);
+        };
+        AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+        {
+            Log("FATAL DomainUnhandledException terminating=" + e.IsTerminating + " ex=" + (e.ExceptionObject != null ? e.ExceptionObject.ToString() : "null"));
+        };
+        TaskScheduler.UnobservedTaskException += (s, e) =>
+        {
+            Log("Task.UnobservedTaskException: " + e.Exception.ToString());
+        };
+
+        Timer _t = new Timer(_ =>
+        {
+            try
+            {
+                using Process p = Process.GetCurrentProcess();
+                Process[] sb = Process.GetProcessesByName("sing-box");
+                int sbn = sb.Length;
+                foreach (Process x in sb) x.Dispose();
+                Log("HEARTBEAT threads=" + p.Threads.Count + " handles=" + p.HandleCount + " wsMB=" + (p.WorkingSet64 / 1048576) + " singbox=" + sbn);
+            }
+            catch { }
+        }, null, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30));
+        GC.KeepAlive(_t);
+    }
+}
+'''
+
+ef_path = "v2rayN/ServiceLib/Services/ExitForensics.cs"
+if not os.path.exists(ef_path):
+    open(ef_path, "w", encoding="utf-8", newline="\n").write(FORENSIC_CS)
+
+app_path = "v2rayN/v2rayN.Windows/App.xaml.cs"
+if os.path.exists(app_path):
+    ac = open(app_path, encoding="utf-8").read()
+    if "ExitForensics.Start()" not in ac:
+        ac = ac.replace(
+            "        TaskScheduler.UnobservedTaskException += TaskScheduler_UnobservedTaskException;",
+            "        TaskScheduler.UnobservedTaskException += TaskScheduler_UnobservedTaskException;\n        global::ServiceLib.ExitForensics.Start();",
+            1)
+        old_dup = "            ProgramStarted.Set();\n            Environment.Exit(0);"
+        if old_dup in ac:
+            ac = ac.replace(old_dup,
+                "            ProgramStarted.Set();\n            global::ServiceLib.ExitForensics.Log(\"Environment.Exit(0) duplicate-instance branch\");\n            Environment.Exit(0);", 1)
+        old_init = "            Environment.Exit(0);\n            return;\n        }\n\n        AppManager.Instance.WindowDialog"
+        if old_init in ac:
+            ac = ac.replace(old_init,
+                "            global::ServiceLib.ExitForensics.Log(\"Environment.Exit(0) InitApp returned false\");\n" + old_init, 1)
+        old_disp = '        Logging.SaveLog("App_DispatcherUnhandledException", e.Exception);'
+        if old_disp in ac:
+            ac = ac.replace(old_disp,
+                old_disp + '\n        global::ServiceLib.ExitForensics.Log("App_DispatcherUnhandledException (Handled=true): " + e.Exception.ToString());', 1)
+        old_dom = "    private void CurrentDomain_UnhandledException(object sender, UnhandledExceptionEventArgs e)\n    {"
+        if old_dom in ac:
+            ac = ac.replace(old_dom,
+                old_dom + '\n        global::ServiceLib.ExitForensics.Log("CurrentDomain_UnhandledException: " + (e.ExceptionObject != null ? e.ExceptionObject.ToString() : "null"));', 1)
+        old_onexit = '        Logging.SaveLog("OnExit");'
+        if old_onexit in ac:
+            ac = ac.replace(old_onexit,
+                old_onexit + '\n        global::ServiceLib.ExitForensics.Log("WPF OnExit called, ApplicationExitCode=" + e.ApplicationExitCode);', 1)
+        open(app_path, "w", encoding="utf-8", newline="\n").write(ac)
+
+app_mgr_path = "v2" + "ray" + "N/ServiceLib/Manager/AppManager.cs"
+if os.path.exists(app_mgr_path):
+    mg = open(app_mgr_path, encoding="utf-8").read()
+    if "ExitForensics" not in mg:
+        old_b = '            Logging.SaveLog("AppExitAsync Begin");'
+        if old_b in mg:
+            mg = mg.replace(old_b, old_b + '\n            global::ServiceLib.ExitForensics.Log("AppExitAsync Begin needShutdown=" + needShutdown + " stack:\\n" + new System.Diagnostics.StackTrace(1, false).ToString());', 1)
+        old_s = "    public void Shutdown(bool byUser)\n    {"
+        if old_s in mg:
+            mg = mg.replace(old_s, old_s + '\n        global::ServiceLib.ExitForensics.Log("Shutdown(byUser=" + byUser + ") stack:\\n" + new System.Diagnostics.StackTrace(1, false).ToString());', 1)
+        open(app_mgr_path, "w", encoding="utf-8", newline="\n").write(mg)
+
+if os.path.exists(PATH):
+    cu = open(PATH, encoding="utf-8").read()
+    if "CustomUpdater -> AppExitAsync" not in cu:
+        cu = _re.sub(
+            r'(?m)^([ \t]*)await AppManager\.Instance\.AppExitAsync\(true\);',
+            lambda m: m.group(1) + 'global::ServiceLib.ExitForensics.Log("CustomUpdater -> AppExitAsync(true)");\n' + m.group(1) + 'await AppManager.Instance.AppExitAsync(true);',
+            cu)
+        open(PATH, "w", encoding="utf-8", newline="\n").write(cu)
+
+sp_path = "v2" + "ray" + "N/ServiceLib/Services/SpeedtestService.cs"
+if os.path.exists(sp_path):
+    sp = open(sp_path, encoding="utf-8").read()
+    if "processService?.Dispose();" not in sp:
+        sp = sp.replace("await processService?.StopAsync();", "await processService?.StopAsync();\n                processService?.Dispose();")
+        open(sp_path, "w", encoding="utf-8", newline="\n").write(sp)
+
+print("tweak: ExitForensics hooks applied")
