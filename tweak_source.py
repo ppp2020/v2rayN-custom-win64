@@ -503,6 +503,7 @@ if os.path.exists(PEM):
 
     public void SetTestDelay(string indexId, int delay)
     {
+        indexId ??= string.Empty;
         var profileEx = GetProfileExItem(indexId);
         if (delay < 0)
         {
@@ -514,7 +515,7 @@ if os.path.exists(PEM):
             }
             // custom: grace period - keep the previous positive delay so the node stays visible,
             // the background loop keeps testing it; only the 3rd consecutive failure writes -1.
-            if (Handler.Data.ConfigTextHandler.Config.SpeedTestItem.HideFailedNodes
+            if (Handler.Data.ConfigTextHandler.Config?.SpeedTestItem?.HideFailedNodes == true
                 && profileEx.Delay > 0 && prevStreak + 1 < 3)
             {
                 return;
@@ -593,6 +594,85 @@ if os.path.exists(PVM):
         else:
             print("tweak: ProfilesViewModel result block anchor not found, abort")
             sys.exit(1)
+
+# ---- 8b) ProfilesViewModel: 修复自动故障转移取不到延迟/排序 + 退出时停止自动测速循环 ----
+if os.path.exists(PVM):
+    pvm = open(PVM, encoding="utf-8").read()
+    changed = False
+
+    if "dicEx" not in pvm:
+        old_failover = '''            var ordered = lstAll.Where(t => t != null).OrderBy(t => t.Sort).ToList();
+            var pos = ordered.FindIndex(t => t.IndexId == failedIndexId);
+            var start = pos < 0 ? 0 : pos;
+
+            ProfileItemModel? next = null;
+            for (var step = 1; step <= ordered.Count; step++)
+            {
+                var cand = ordered[(start + step) % ordered.Count];
+                if (cand.IndexId == failedIndexId || IsExcludeRealPing(cand.IndexId))
+                {
+                    continue;
+                }
+                if (cand.Delay > 0)
+                {
+                    next = cand;
+                    break;
+                }
+            }
+'''
+        new_failover = '''            // custom fix: ProfileModels rows carry no Delay/Sort (those live in ProfileExManager), join them in
+            var dicEx = new Dictionary<string, ProfileExItem>();
+            foreach (var exItem in await ProfileExManager.Instance.GetProfileExs())
+            {
+                dicEx[exItem.IndexId ?? string.Empty] = exItem;
+            }
+            var ordered = lstAll.Where(t => t != null)
+                .OrderBy(t => dicEx.TryGetValue(t.IndexId ?? string.Empty, out var exSort) ? exSort.Sort : 0)
+                .ToList();
+            var pos = ordered.FindIndex(t => t.IndexId == failedIndexId);
+            var start = pos < 0 ? 0 : pos;
+
+            ProfileItemModel? next = null;
+            for (var step = 1; step <= ordered.Count; step++)
+            {
+                var cand = ordered[(start + step) % ordered.Count];
+                if (cand.IndexId == failedIndexId || IsExcludeRealPing(cand.IndexId))
+                {
+                    continue;
+                }
+                if (dicEx.TryGetValue(cand.IndexId ?? string.Empty, out var exCand) && exCand.Delay > 0)
+                {
+                    next = cand;
+                    break;
+                }
+            }
+'''
+        if old_failover in pvm:
+            pvm = pvm.replace(old_failover, new_failover, 1)
+            report.append("pvm-failover-join")
+            changed = True
+        else:
+            print("tweak: AutoFailover anchor not found, abort")
+            sys.exit(1)
+
+    if "StopAutoRealPing());" not in pvm:
+        old_start = '''        StartAutoRealPing();
+
+        _ = Init();'''
+        new_start = '''        StartAutoRealPing();
+        AppEvents.AppExitRequested.AsObservable().Subscribe(_ => StopAutoRealPing());
+
+        _ = Init();'''
+        if old_start in pvm:
+            pvm = pvm.replace(old_start, new_start, 1)
+            report.append("pvm-stop-loop-on-exit")
+            changed = True
+        else:
+            print("tweak: StartAutoRealPing anchor not found, abort")
+            sys.exit(1)
+
+    if changed:
+        open(PVM, "w", encoding="utf-8", newline="\n").write(pvm)
 
 # ---- 9) 应用更新重启脚本加固：cd /d + ping 等待 + 启动校验重试 + 日志 ----
 if "exeNameApp" not in src:
