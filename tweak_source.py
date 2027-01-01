@@ -860,3 +860,136 @@ if os.path.exists(sp_path):
         open(sp_path, "w", encoding="utf-8", newline="\n").write(sp)
 
 print("tweak: ExitForensics hooks applied")
+
+# ---- 11) 统计持久化：每 30 秒落库 + 退出第一步先存统计（防关机/强杀丢总下载） ----
+stat_path = "v2" + "ray" + "N/ServiceLib/Manager/StatisticsManager.cs"
+if os.path.exists(stat_path):
+    st = open(stat_path, encoding="utf-8").read()
+    if "StartAutoSave" not in st:
+        old_fields = "    private Func<ServerSpeedItem, Task>? _updateFunc;"
+        if old_fields not in st:
+            print("tweak: StatisticsManager fields anchor not found, abort")
+            sys.exit(1)
+        st = st.replace(old_fields,
+            old_fields + "\n    private System.Threading.Timer? _saveTimer;\n    private int _saving;", 1)
+
+        old_save = '''    public async Task SaveTo()
+    {
+        try
+        {
+            if (_lstServerStat != null)
+            {
+                await SQLiteHelper.Instance.UpdateAllAsync(_lstServerStat);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog(_tag, ex);
+        }
+    }
+'''
+        new_save = '''    public async Task SaveTo() // custom: periodic flush + exit flush with reentrancy guard
+    {
+        if (System.Threading.Interlocked.Exchange(ref _saving, 1) == 1)
+        {
+            return;
+        }
+        try
+        {
+            if (_lstServerStat != null)
+            {
+                var snapshot = _lstServerStat.Select(t => new ServerStatItem
+                {
+                    IndexId = t.IndexId,
+                    TotalUp = t.TotalUp,
+                    TotalDown = t.TotalDown,
+                    TodayUp = t.TodayUp,
+                    TodayDown = t.TodayDown,
+                    DateNow = t.DateNow,
+                }).ToList();
+                await SQLiteHelper.Instance.UpdateAllAsync(snapshot);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog(_tag, ex);
+        }
+        finally
+        {
+            System.Threading.Interlocked.Exchange(ref _saving, 0);
+        }
+    }
+
+    private void StartAutoSave()
+    {
+        try
+        {
+            _saveTimer?.Dispose();
+            _saveTimer = new System.Threading.Timer(async _ =>
+            {
+                try
+                {
+                    await SaveTo();
+                }
+                catch
+                {
+                }
+            }, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog(_tag, ex);
+        }
+    }
+'''
+        if old_save not in st:
+            print("tweak: StatisticsManager SaveTo anchor not found, abort")
+            sys.exit(1)
+        st = st.replace(old_save, new_save, 1)
+
+        old_close = '''    public void Close()
+    {
+        try
+        {
+            _statisticsXray?.Close();'''
+        new_close = '''    public void Close()
+    {
+        try
+        {
+            _saveTimer?.Dispose();
+            _saveTimer = null;
+            _statisticsXray?.Close();'''
+        if old_close not in st:
+            print("tweak: StatisticsManager Close anchor not found, abort")
+            sys.exit(1)
+        st = st.replace(old_close, new_close, 1)
+
+        old_initdata = "        _lstServerStat = await SQLiteHelper.Instance.TableAsync<ServerStatItem>().ToListAsync();\n    }"
+        new_initdata = "        _lstServerStat = await SQLiteHelper.Instance.TableAsync<ServerStatItem>().ToListAsync();\n        StartAutoSave();\n    }"
+        if old_initdata not in st:
+            print("tweak: StatisticsManager InitData anchor not found, abort")
+            sys.exit(1)
+        st = st.replace(old_initdata, new_initdata, 1)
+
+        open(stat_path, "w", encoding="utf-8", newline="\n").write(st)
+        print("tweak: StatisticsManager auto-save patched")
+    else:
+        print("tweak: StatisticsManager already patched")
+
+app_mgr2 = "v2" + "ray" + "N/ServiceLib/Manager/AppManager.cs"
+if os.path.exists(app_mgr2):
+    mg2 = open(app_mgr2, encoding="utf-8").read()
+    if "custom: flush stats first" not in mg2:
+        old_sys = '''            await SysProxyHandler.UpdateSysProxy(CurrentConfig, true);
+            AppEvents.AppExitRequested.Publish();'''
+        new_sys = '''            await StatisticsManager.Instance.SaveTo(); // custom: flush stats first on exit/shutdown
+            await SysProxyHandler.UpdateSysProxy(CurrentConfig, true);
+            AppEvents.AppExitRequested.Publish();'''
+        if old_sys not in mg2:
+            print("tweak: AppManager SysProxy anchor not found, abort")
+            sys.exit(1)
+        mg2 = mg2.replace(old_sys, new_sys, 1)
+        open(app_mgr2, "w", encoding="utf-8", newline="\n").write(mg2)
+        print("tweak: AppManager early stats flush patched")
+    else:
+        print("tweak: AppManager already patched")
